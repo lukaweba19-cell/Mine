@@ -111,6 +111,17 @@ local tornadoRotSpeed = 1000 -- spin speed: studs travelled per second around th
 local tornadoAttract = 2200 -- max studs/sec a part moves while it is being pulled in
 local claimedParts = {} -- [part] = {ring, h, angle, owned, ...}
 local tornadoConn = nil
+-- Float Me: the one part you stand on. Declared up here because the tornado
+-- claim/step functions below have to be able to skip it.
+local RIDE = {
+	part = nil, -- the part under your feet
+	rot = nil, -- rotation frozen at pick time: it never spins
+	halfY = 0, -- world-space half height with that rotation
+	attached = false, -- false until the part is placed under the feet
+	last = 0, -- heartbeat clock
+	orig = nil,
+	tool = nil, -- the wand sitting in the backpack
+}
 
 -- OpenRouter (hardcoded) — openrouter/free auto-picks best free model
 local DEFAULT_OPENROUTER_KEY = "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"
@@ -1403,14 +1414,14 @@ Instance.new("UICorner", floatBtn).CornerRadius = UDim.new(0, 6)
 
 local wpHint = Instance.new("TextLabel")
 wpHint.BackgroundTransparency = 1
-wpHint.Size = UDim2.new(1, -28, 0, 30)
+wpHint.Size = UDim2.new(1, -28, 0, 38)
 wpHint.Position = UDim2.fromOffset(14, 126)
 wpHint.Font = Enum.Font.Gotham
 wpHint.TextSize = 10
 wpHint.TextColor3 = MUTED
 wpHint.TextXAlignment = Enum.TextXAlignment.Left
 wpHint.TextWrapped = true
-wpHint.Text = "Set WP = tornado center. Float Me = parts follow you. Parts auto-claim & lock to you."
+wpHint.Text = "Tornado = WP centre. Float Me = wand: click any part to stand on it."
 wpHint.Parent = wpPage
 
 local function refreshWpStatus()
@@ -2285,6 +2296,7 @@ local function makePartState(part)
 end
 
 local function claimPart(part)
+	if RIDE.part and part == RIDE.part then return end -- the platform is not tornado food
 	if not isClaimable(part) then return end
 	if claimedParts[part] then return end
 	for _, x in ipairs(part:GetChildren()) do
@@ -2318,10 +2330,8 @@ local function scanAndClaim()
 end
 
 local function getTornadoCenter()
-	if floatAroundMe then
-		local r = root()
-		if r then return r.Position end
-	end
+	-- Float Me is its own thing now (one part under the feet); the tornado is
+	-- driven by the waypoint alone, never by the player's position.
 	if waypointSet and waypointPos then
 		return waypointPos
 	end
@@ -2355,7 +2365,10 @@ local function stepTornado(dt)
 	local now = os.clock()
 
 	for part, st in pairs(claimedParts) do
-		if not part or not part.Parent or part.Anchored or not part:IsDescendantOf(workspace) then
+		if RIDE.part and part == RIDE.part then
+			-- Float Me is standing on this one: it must stay completely still
+			claimedParts[part] = nil
+		elseif not part or not part.Parent or part.Anchored or not part:IsDescendantOf(workspace) then
 			claimedParts[part] = nil
 		elseif TORN.AssemblyInCharacter(part, player.Character) then
 			-- got welded onto an avatar after being claimed: release it at once
@@ -2516,9 +2529,11 @@ local function stopTornado()
 			end
 		end
 	end
-	TORN.applyRange(false)
+	-- Float Me may still be riding a part and needs the wider range; it puts the
+	-- range back itself when it is switched off.
+	if not floatAroundMe then TORN.applyRange(false) end
 	pcall(function() player.ReplicationFocus = nil end)
-	wpHint.Text = "Set WP = tornado center. Float Me = parts follow you. Parts auto-claim & lock to you."
+	wpHint.Text = "Tornado = WP centre. Float Me = wand: click any part to stand on it."
 	wpHint.TextColor3 = MUTED
 	showToast(string.format("🌪 Tornado off — %d parts released", TORN.stats.grabbed), 2.5)
 	refreshTornadoBtns()
@@ -2532,9 +2547,234 @@ tornadoBtn.MouseButton1Click:Connect(function()
 	end
 end)
 
-floatBtn.MouseButton1Click:Connect(function()
-	floatAroundMe = not floatAroundMe
+-- ============================================================
+-- FLOAT ME: the wand that stands you on the part you click
+-- ============================================================
+-- Turning Float Me on drops a Part Wand into the backpack. Equip it, click a
+-- part, and that part goes under your feet: centred on your character, its top
+-- face at the bottom of your feet, following you when you walk, jump or fly.
+--
+-- It grabs whatever you aim at (no ownership check - the ownership API is
+-- server-only and cannot be read from a client anyway). Only body parts, tools,
+-- accessories and character-welded props are refused.
+--
+-- The follow is physics, not a per-frame teleport: AssemblyLinearVelocity, so
+-- the part stays a normal solid unanchored part other players can stand on and
+-- be carried by. Angular velocity is pinned to zero so it never spins, and the
+-- gravity acting on it is cancelled every frame so it never falls.
+--
+-- Everything lives on the RIDE table declared at the top of the file instead of
+-- new locals: this chunk is already at Luau's per-function local limit.
+RIDE.maxSpeed = 400 -- studs/s cap while it runs down your feet
+RIDE.lift = 0.05 -- studs the top of the platform sits below the feet
+
+function RIDE.touchFlag(part)
+	local ok, t = pcall(function() return part.CanTouch end)
+	return ok and t or nil
+end
+
+-- vertical half extent of the part with the rotation frozen at pick time
+function RIDE.halfHeight(part)
+	local cf = part.CFrame
+	local ax = math.abs(cf:VectorToWorldSpace(Vector3.new(1, 0, 0)).Y) * part.Size.X * 0.5
+	local ay = math.abs(cf:VectorToWorldSpace(Vector3.new(0, 1, 0)).Y) * part.Size.Y * 0.5
+	local az = math.abs(cf:VectorToWorldSpace(Vector3.new(0, 0, 1)).Y) * part.Size.Z * 0.5
+	return ax + ay + az
+end
+
+-- lowest point of the character itself. The equipped wand (and any accessory)
+-- is skipped: a 2 stud handle hanging off the hand would otherwise drag the
+-- "feet" height down and leave the platform floating below the character.
+function RIDE.feetY(char, r)
+	local lowest = nil
+	for _, p in ipairs(char:GetDescendants()) do
+		if p:IsA("BasePart")
+			and not p:FindFirstAncestorOfClass("Tool")
+			and not p:FindFirstAncestorOfClass("Accessory") then
+			local y = p.Position.Y - p.Size.Y * 0.5
+			if not lowest or y < lowest then lowest = y end
+		end
+	end
+	if lowest then return lowest end
+	return r.Position.Y - r.Size.Y * 0.5
+end
+
+function RIDE.release(restore)
+	local part, orig = RIDE.part, RIDE.orig
+	RIDE.part, RIDE.rot, RIDE.halfY, RIDE.orig = nil, nil, 0, nil
+	RIDE.attached = false
+	if part and part.Parent then
+		pcall(function()
+			part.AssemblyLinearVelocity = Vector3.zero
+			part.AssemblyAngularVelocity = Vector3.zero
+		end)
+		if restore and orig then
+			pcall(function() part.CanCollide = orig.collide end)
+			if orig.touch ~= nil then pcall(function() part.CanTouch = orig.touch end) end
+			pcall(function() part.Anchored = orig.anchored end)
+		end
+	end
+end
+
+function RIDE.validPart(part)
+	if not part or not part:IsA("BasePart") then return false, "point the wand at a part, then click" end
+	if not part:IsDescendantOf(workspace) then return false, "that part is not in the workspace" end
+	if part.Name == "HumanoidRootPart" then return false, "that is a character part" end
+	if RIDE.tool and part:IsDescendantOf(RIDE.tool) then return false, "that is the wand" end
+	if isCharacterPart(part) then return false, "that is a character part" end
+	if TORN.AssemblyInCharacter(part, player.Character) then return false, "that part is welded to an avatar" end
+	if part:FindFirstAncestorOfClass("Tool") or part:FindFirstAncestorOfClass("Accessory") then return false, "that is a tool or accessory" end
+	return true
+end
+
+function RIDE.aim()
+	local cam = workspace.CurrentCamera
+	if not cam then return nil end
+	local pos = UIS:GetMouseLocation()
+	local ray = cam:ViewportPointToRay(pos.X, pos.Y)
+	local params = RaycastParams.new()
+	params.FilterType = Enum.RaycastFilterType.Exclude
+	local ignore = {}
+	if player.Character then ignore[#ignore + 1] = player.Character end
+	if RIDE.tool then ignore[#ignore + 1] = RIDE.tool end
+	params.FilterDescendantsInstances = ignore
+	params.IgnoreWater = true
+	local hit = workspace:Raycast(ray.Origin, ray.Direction * 1000, params)
+	return hit and hit.Instance or nil
+end
+
+function RIDE.pick()
+	if not floatAroundMe then return end
+	local part = RIDE.aim()
+	local usable, why = RIDE.validPart(part)
+	if not usable then
+		showToast("🪄 " .. tostring(why or "point the wand at a part, then click"), 2.5)
+		return
+	end
+	RIDE.release(true)
+	RIDE.part = part
+	RIDE.orig = { collide = part.CanCollide, anchored = part.Anchored, touch = RIDE.touchFlag(part) }
+	RIDE.attached = false
+	-- the tornado must never fight the platform for this part
+	claimedParts[part] = nil
+	if Network and Network.Parts then Network.Parts[part] = nil end
+	showToast("🧱 " .. part.Name .. " — under your feet", 2.5)
+end
+
+function RIDE.step(dt)
+	local part = RIDE.part
+	if not part then return end
+	local char = player.Character
+	local r = root()
+	if not char or not r then return end
+	if not part.Parent or not part:IsDescendantOf(workspace) then
+		RIDE.part, RIDE.rot, RIDE.halfY, RIDE.orig = nil, nil, 0, nil
+		RIDE.attached = false
+		wpStatus.Text = "The part you were on is gone"
+		wpStatus.TextColor3 = MUTED
+		return
+	end
+	-- a prop welded onto an avatar drags that avatar: never drive those
+	if TORN.AssemblyInCharacter(part, char) then return end
+
+	if not RIDE.attached then
+		-- place it under the feet once, then let physics keep it there
+		RIDE.attached = true
+		RIDE.rot = part.CFrame - part.CFrame.Position
+		RIDE.halfY = RIDE.halfHeight(part)
+		pcall(function() part.Anchored = false end)
+		part.CanCollide = true
+		local pos = Vector3.new(r.Position.X, RIDE.feetY(char, r) - RIDE.halfY - RIDE.lift, r.Position.Z)
+		pcall(function() part.CFrame = CFrame.new(pos) * RIDE.rot end)
+		pcall(function() part.AssemblyLinearVelocity = Vector3.zero end)
+		wpStatus.Text = "Standing on: " .. part.Name
+		wpStatus.TextColor3 = ON
+		return
+	end
+
+	part.CanCollide = true
+	local pos = Vector3.new(r.Position.X, RIDE.feetY(char, r) - RIDE.halfY - RIDE.lift, r.Position.Z)
+	local delta = pos - part.Position
+	local stepTime = math.clamp(dt or (1 / 60), 1 / 240, 1 / 15)
+	if delta.Magnitude > 30 then
+		-- too far behind to run it down: grab it back once, then physics again
+		pcall(function() part.CFrame = CFrame.new(pos) * RIDE.rot end)
+		part.AssemblyLinearVelocity = Vector3.zero
+	else
+		local vel = delta / stepTime
+		if vel.Magnitude > RIDE.maxSpeed then vel = vel.Unit * RIDE.maxSpeed end
+		part.AssemblyLinearVelocity = vel
+	end
+	-- no spin, ever: the part keeps its rotation and stays flat under you
+	pcall(function() part.AssemblyAngularVelocity = Vector3.zero end)
+end
+
+function RIDE.buildTool()
+	if not floatAroundMe then return end
+	if RIDE.tool and RIDE.tool.Parent then return end
+	local backpack = player:FindFirstChildOfClass("Backpack")
+	if not backpack then return end
+	local tool = Instance.new("Tool")
+	tool.Name = "Part Wand"
+	tool.ToolTip = "Click a part to stand on it"
+	tool.CanBeDropped = false
+	local handle = Instance.new("Part")
+	handle.Name = "Handle"
+	handle.Size = Vector3.new(0.18, 0.18, 2.2)
+	handle.Material = Enum.Material.Neon
+	handle.Color = PURPLE
+	handle.CanCollide = false
+	handle.CanTouch = false
+	handle.Massless = true
+	handle.TopSurface = Enum.SurfaceType.Smooth
+	handle.BottomSurface = Enum.SurfaceType.Smooth
+	handle.Parent = tool
+	local light = Instance.new("PointLight")
+	light.Color = PURPLE
+	light.Brightness = 2
+	light.Range = 10
+	light.Parent = handle
+	RIDE.tool = tool
+	tool.Activated:Connect(RIDE.pick)
+	tool.Parent = backpack
+end
+
+function RIDE.setFloat(on)
+	if floatAroundMe == on then return end
+	floatAroundMe = on
+	if on then
+		if not tornadoEnabled and not TORN.savedRange then TORN.applyRange(true) end
+		RIDE.buildTool()
+		showToast("🪄 Part Wand added — equip it and click a part", 4)
+	else
+		RIDE.release(true)
+		if RIDE.tool then
+			pcall(function() RIDE.tool:Destroy() end)
+			RIDE.tool = nil
+		end
+		if not tornadoEnabled then TORN.applyRange(false) end
+		refreshWpStatus()
+		showToast("Float Me off — part released", 2.5)
+	end
 	refreshTornadoBtns()
+end
+
+floatBtn.MouseButton1Click:Connect(function() RIDE.setFloat(not floatAroundMe) end)
+
+-- one driver for the whole session: it only does work while Float Me is on
+RunService.Heartbeat:Connect(function()
+	local now = os.clock()
+	local dt = now - (RIDE.last or now)
+	RIDE.last = now
+	if not floatAroundMe then return end
+	if not tornadoEnabled and not TORN.savedRange then TORN.applyRange(true) end
+	RIDE.step(dt)
+end)
+
+player.CharacterAdded:Connect(function()
+	task.delay(1, function()
+		if floatAroundMe then RIDE.buildTool() end
+	end)
 end)
 -- ============================================================
 -- UI PAGE: show/hide side buttons
