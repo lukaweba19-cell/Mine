@@ -1,21 +1,172 @@
-
-
-
 local Players = game:GetService("Players")
 local UIS = game:GetService("UserInputService")
 local RunService = game:GetService("RunService")
 
 local player = Players.LocalPlayer
-local PURPLE = Color3.fromRGB(140, 60, 255)
-local PURPLE_DIM = Color3.fromRGB(90, 40, 170)
-local BG = Color3.fromRGB(12, 10, 18)
-local PANEL = Color3.fromRGB(22, 18, 32)
-local TEXT = Color3.fromRGB(235, 230, 255)
-local OFF = Color3.fromRGB(50, 45, 60)
-local ON = Color3.fromRGB(80, 180, 90)
-local MUTED = Color3.fromRGB(140, 130, 160)
-local RED = Color3.fromRGB(160, 50, 60)
+local COL = {
+	PURPLE = Color3.fromRGB(140, 60, 255),
+	PURPLE_DIM = Color3.fromRGB(90, 40, 170),
+	BG = Color3.fromRGB(12, 10, 18),
+	PANEL = Color3.fromRGB(22, 18, 32),
+	TEXT = Color3.fromRGB(235, 230, 255),
+	OFF = Color3.fromRGB(50, 45, 60),
+	ON = Color3.fromRGB(80, 180, 90),
+	MUTED = Color3.fromRGB(140, 130, 160),
+	RED = Color3.fromRGB(160, 50, 60)
+}
 
+-- Real wand meshes from Roblox's own gear (public assets, each one downloaded and
+-- checked before being put here), so the two wands look like actual wands in the
+-- hand and in the backpack instead of a pink stick:
+--   Fling Wand  = Dracovin's Wand (gear 56561607 "WizardWand")
+--                 mesh 56180192, texture 56180133, icon 56180032, handle 0.2 x 0.2 x 1.14
+--   Float Wand  = Nova Wand (gear 27860496 "MasterStaffOfSparks")
+--                 mesh 27840040, texture 27840082, icon 27840160, handle 1 x 0.8 x 4
+local WAND_LOOKS = {
+	fling = {
+		mesh = "rbxassetid://56180192",
+		texture = "rbxassetid://56180133",
+		icon = "rbxassetid://56180032",
+		size = Vector3.new(0.2, 0.2, 1.14),
+		gripPos = Vector3.new(0, 0.02, -0.58),
+		gripRight = Vector3.new(-1, 0, 0),
+		gripUp = Vector3.new(0, 0, 1),
+	},
+	float = {
+		mesh = "rbxassetid://27840040",
+		texture = "rbxassetid://27840082",
+		icon = "rbxassetid://27840160",
+		size = Vector3.new(1, 0.8, 4),
+		gripPos = Vector3.new(0, 0, -0.9),
+		gripRight = Vector3.new(0, -1, 0),
+		gripUp = Vector3.new(0, 0, 1),
+	},
+}
+
+-- turns the plain handle into the real mesh: right size, right texture, right grip
+local function dressWand(tool, handle, look)
+	handle.Size = look.size
+	handle.Material = Enum.Material.Plastic
+	handle.Color = Color3.fromRGB(255, 255, 255)
+	local mesh = Instance.new("SpecialMesh")
+	mesh.Name = "Mesh"
+	mesh.MeshType = Enum.MeshType.FileMesh
+	mesh.MeshId = look.mesh
+	mesh.TextureId = look.texture
+	mesh.Scale = Vector3.new(1, 1, 1)
+	mesh.Parent = handle
+	pcall(function() tool.TextureId = look.icon end)
+	pcall(function()
+		tool.Grip = CFrame.fromMatrix(look.gripPos, look.gripRight, look.gripUp)
+	end)
+end
+
+
+
+
+
+
+
+
+-- these two blocks run inside a function so they add no chunk locals
+;(function()
+-- ███ LOGGING ███
+-- Nothing important is swallowed silently any more. Every step of the wand, the
+-- fling, the water and the island systems prints to the executor console with a
+-- [Wand] tag, and every protected call that fails prints the error instead of
+-- dying quietly. The last 400 lines are kept in getgenv().WAND_LOG; print them
+-- at any time with WAND_DUMP(). Chatty INFO lines can be turned off with
+-- WAND_QUIET = true - errors and warnings always print.
+WANDLOG = {}
+WANDLOG.lines = {}
+WANDLOG.quiet = false
+do
+	local okQuiet, quiet = pcall(function() return getgenv().WAND_QUIET == true end)
+	if okQuiet and quiet then WANDLOG.quiet = true end
+
+	local function emit(tag, ...)
+		local pieces = {}
+		for i = 1, select("#", ...) do
+			pieces[i] = tostring((select(i, ...)))
+		end
+		local line = string.format("[Wand][%s] %s", tag, table.concat(pieces, " "))
+		WANDLOG.lines[#WANDLOG.lines + 1] = line
+		if #WANDLOG.lines > 400 then table.remove(WANDLOG.lines, 1) end
+		if tag == "ERROR" or tag == "WARN" then
+			pcall(warn, line)
+		elseif not WANDLOG.quiet then
+			pcall(print, line)
+		end
+	end
+
+	function WANDLOG.info(...) emit("INFO", ...) end
+	function WANDLOG.warn(...) emit("WARN", ...) end
+	function WANDLOG.err(...) emit("ERROR", ...) end
+
+	-- protected call that reports the failure instead of hiding it
+	function WANDLOG.try(label, fn, ...)
+		local ok, a, b, c = pcall(fn, ...)
+		if not ok then
+			emit("ERROR", tostring(label) .. " -> " .. tostring(a))
+		end
+		return ok, a, b, c
+	end
+
+	function WANDLOG.dump()
+		for _, line in ipairs(WANDLOG.lines) do pcall(print, line) end
+		return #WANDLOG.lines
+	end
+
+	pcall(function()
+		getgenv().WAND_LOG = WANDLOG.lines
+		getgenv().WAND_DUMP = WANDLOG.dump
+		getgenv().WandLog = WANDLOG
+	end)
+end
+
+-- startup diagnostics: this is the block to read when the script works on one
+-- executor and not on another
+do
+	local function has(name)
+		local ok, kind = pcall(function() return type(_G[name]) end)
+		if ok and kind == "function" then return "yes" end
+		local ok2, kind2 = pcall(function() return type(rawget(getfenv(0) or _G, name)) end)
+		return (ok2 and kind2 == "function") and "yes" or "no"
+	end
+	local function feature(service, member)
+		local ok, value = pcall(function() return service[member] end)
+		return (ok and type(value) == "function") and "yes" or "no"
+	end
+	local okExec, executor = pcall(function()
+		return (type(identifyexecutor) == "function") and identifyexecutor() or "unknown"
+	end)
+	local okName, gameName = pcall(function() return game.Name end)
+	local okPlace, placeId = pcall(function() return game.PlaceId or 0 end)
+	WANDLOG.info("==== script start ====")
+	WANDLOG.info("game:", okName and tostring(gameName) or "?", "| placeId:", okPlace and tostring(placeId) or "?")
+	WANDLOG.info("executor:", okExec and tostring(executor) or "unknown")
+	WANDLOG.info("luau:", tostring(_VERSION))
+	WANDLOG.info("httpget:", feature(game, "HttpGet"),
+		"| isfile:", has("isfile"),
+		"| readfile:", has("readfile"),
+		"| writefile:", has("writefile"),
+		"| setclipboard:", has("setclipboard"),
+		"| queue_on_teleport:", has("queue_on_teleport"),
+		"| getconnections:", has("getconnections"),
+		"| hookfunction:", has("hookfunction"),
+		"| sethiddenproperty:", has("sethiddenproperty"),
+		"| getsenv:", has("getsenv"),
+		"| cloneref:", has("cloneref"),
+		"| gethui:", has("gethui"),
+		"| getrawmetatable:", has("getrawmetatable"),
+		"| firetouchinterest:", has("firetouchinterest"),
+		"| getcustomasset:", has("getcustomasset"),
+		"| setfpscap:", has("setfpscap"))
+	WANDLOG.info("coregui:", tostring(type(game:FindService("CoreGui")) == "Instance"),
+		"| startergui:", tostring(game:FindService("StarterGui") ~= nil))
+end
+
+end)()
 
 local SETTINGS
 do
@@ -82,10 +233,15 @@ local open = false
 local emotesOpen = false
 local playersOpen = false
 local chatOpen = false
-local speedVal = 16
-local jumpVal = 50
-local noclipOn = false
-local flyOn = false
+local MOV = {
+	speed = 16,
+	jump = 50,
+	noclip = false,
+	fly = false
+}
+
+
+
 
 
 local showFlyBtn = SETTINGS.flag("showFlyBtn", true)
@@ -93,12 +249,19 @@ local showEmotesBtn = SETTINGS.flag("showEmotesBtn", true)
 local showPlayersBtn = SETTINGS.flag("showPlayersBtn", true)
 
 
-local tornadoEnabled = false
-local floatAroundMe = false
-local tornadoRadius = 300 
-local tornadoHeight = 120 
-local tornadoRotSpeed = 1000 
-local tornadoAttract = 2200 
+local TOR = {
+	enabled = false,
+	float = false,
+	radius = 300,
+	height = 120,
+	rot = 1000,
+	attract = 2200
+}
+
+
+
+
+
 local claimedParts = {} 
 local tornadoConn = nil
 
@@ -421,18 +584,18 @@ end
 local function applyStats()
 	local h = humanoid()
 	if not h then return end
-	h.WalkSpeed = speedVal
-	pcall(function() h.JumpPower = jumpVal end)
-	pcall(function() h.JumpHeight = jumpVal / 7.2 end)
+	h.WalkSpeed = MOV.speed
+	pcall(function() h.JumpPower = MOV.jump end)
+	pcall(function() h.JumpHeight = MOV.jump / 7.2 end)
 end
 
 local function setNoclip(state)
-	noclipOn = state
+	MOV.noclip = state
 	if noclipConn then
 		noclipConn:Disconnect()
 		noclipConn = nil
 	end
-	if not noclipOn then
+	if not MOV.noclip then
 		local char = player.Character
 		if char then
 			for _, p in ipairs(char:GetDescendants()) do
@@ -450,6 +613,10 @@ local function setNoclip(state)
 	end)
 end
 
+
+-- Fling Wand state, declared early so SAFE can pause itself while a fling is happening
+-- (see the Fling Wand section further down for the whole implementation)
+local FLING = { active = false }
 
 local SAFE = {}
 SAFE.maxVel = tonumber(getgenv().SAFE_MAX_VEL) or 300
@@ -561,13 +728,16 @@ SAFE.step = function()
 	local hum = humanoid()
 	if not r or not hum or not r:IsDescendantOf(workspace) then return end
 	if hum.Health <= 0 then return end
+	-- while our own wand spin owns this velocity, skip ONLY the anti-fling clamp;
+	-- anti-void keeps running so the wand can never drop us out of the map
+	local ownFling = FLING.active
 
 	local ok, vel = pcall(function() return r.AssemblyLinearVelocity end)
 	if not ok or typeof(vel) ~= "Vector3" then vel = Vector3.zero end
 	local raw = vel.Magnitude
 
 	
-	if SAFE.antiFling then
+	if SAFE.antiFling and not ownFling then
 		
 		if raw > SAFE.maxVel then
 			vel = vel.Unit * SAFE.maxVel
@@ -584,7 +754,7 @@ SAFE.step = function()
 		SAFE.applyOtherCollide()
 
 		
-		if SAFE.lastPos and not flyOn and raw > SAFE.flingSpeed
+		if SAFE.lastPos and not MOV.fly and raw > SAFE.flingSpeed
 			and os.clock() - SAFE.saved > 0.6 then
 			if (r.Position - SAFE.lastPos).Magnitude > SAFE.jumpLimit then
 				if SAFE.antiVoid and SAFE.lastSafe then
@@ -606,7 +776,7 @@ SAFE.step = function()
 		SAFE.lastSafe = r.Position
 	end
 
-	if SAFE.antiVoid and not flyOn and os.clock() - SAFE.saved > 0.6 then
+	if SAFE.antiVoid and not MOV.fly and os.clock() - SAFE.saved > 0.6 then
 		local nearVoid = r.Position.Y < destroyY + SAFE.voidMargin
 		local beingFlung = raw > SAFE.flingSpeed * 0.55 or vel.Y < -80
 		if nearVoid and beingFlung then
@@ -625,7 +795,7 @@ SAFE.step = function()
 	end
 
 	
-	if flyOn then
+	if MOV.fly then
 		if SAFE.pad then SAFE.dropPad() end
 		return
 	end
@@ -660,7 +830,7 @@ local function setStatesEnabled(hum, on)
 end
 
 local function stopFly()
-	flyOn = false
+	MOV.fly = false
 	tpwalking = false
 	if flyConn then flyConn:Disconnect() flyConn = nil end
 	if flyMoveConn then flyMoveConn:Disconnect() flyMoveConn = nil end
@@ -685,7 +855,7 @@ local function startFly()
 	local part = flyPart()
 	if not char or not hum or not part then return end
 	stopFly()
-	flyOn = true
+	MOV.fly = true
 	local anim = char:FindFirstChild("Animate")
 	if anim then anim.Disabled = true end
 	for _, t in ipairs(hum:GetPlayingAnimationTracks()) do
@@ -708,19 +878,19 @@ local function startFly()
 
 	tpwalking = true
 	flyMoveConn = RunService.Heartbeat:Connect(function()
-		if not flyOn or not tpwalking then return end
+		if not MOV.fly or not tpwalking then return end
 		local c = player.Character
 		local h = humanoid()
 		if not c or not h or not h.Parent then return end
 		local md = h.MoveDirection
 		if md.Magnitude > 0 then
-			local mult = math.clamp(speedVal / 16, 0.25, 100)
+			local mult = math.clamp(MOV.speed / 16, 0.25, 100)
 			c:TranslateBy(md * mult)
 		end
 	end)
 
 	flyConn = RunService.RenderStepped:Connect(function()
-		if not flyOn then return end
+		if not MOV.fly then return end
 		local part2 = flyPart()
 		local cam = workspace.CurrentCamera
 		if not part2 or not flyBV or not flyBG or not cam then return end
@@ -730,7 +900,7 @@ local function startFly()
 end
 
 local function toggleFly()
-	if flyOn then stopFly() else startFly() end
+	if MOV.fly then stopFly() else startFly() end
 end
 
 local function stopEmote()
@@ -932,7 +1102,7 @@ local function ensureTrollLoop()
 	if trollConn then return end
 	local hum = humanoid()
 	if hum then hum.PlatformStand = true end
-	if not noclipOn then setNoclip(true) end
+	if not MOV.noclip then setNoclip(true) end
 
 	trollConn = RunService.Heartbeat:Connect(function()
 		local any = false
@@ -995,7 +1165,7 @@ player.CharacterAdded:Connect(function()
 	SAFE.onSpawn()
 	task.wait(0.4)
 	applyStats()
-	if noclipOn then setNoclip(true) end
+	if MOV.noclip then setNoclip(true) end
 end)
 
 
@@ -1011,29 +1181,54 @@ local function mkBtn(text, size, pos, parent, bg)
 	local b = Instance.new("TextButton")
 	b.Size = size
 	b.Position = pos
-	b.BackgroundColor3 = bg or PURPLE
-	b.TextColor3 = TEXT
+	b.BackgroundColor3 = bg or COL.PURPLE
+	b.TextColor3 = COL.TEXT
 	b.Font = Enum.Font.GothamBold
 	b.TextSize = 13
 	b.Text = text
 	b.Parent = parent
 	Instance.new("UICorner", b).CornerRadius = UDim.new(0, 10)
 	local s = Instance.new("UIStroke", b)
-	s.Color = PURPLE_DIM
+	s.Color = COL.PURPLE_DIM
 	return b
 end
 
-local toggle = mkBtn("Open", UDim2.fromOffset(88, 40), UDim2.new(0, 12, 0.55, 0), gui, PURPLE)
-do local b = mkBtn("Anims", UDim2.fromOffset(88, 40), UDim2.new(1, -100, 0.55, -96), gui, PURPLE)
-	b.Visible = SETTINGS.flag("showAnimsBtn", true)
-	getgenv().SoloAnimsBtn = b
-end
-local tpBtn = mkBtn("TP", UDim2.fromOffset(88, 40), UDim2.new(1, -100, 0.55, -48), gui, PURPLE)
+-- CRASH: equip Compass -> vote map 3 -> vote map 4 -> unequip (no extra locals)
+local toggle = mkBtn("Open", UDim2.fromOffset(88, 40), UDim2.new(0, 12, 0.55, 0), gui, COL.PURPLE)
+crashBtn = mkBtn("Crash", UDim2.fromOffset(88, 40), UDim2.new(1, -100, 0.55, -96), gui, COL.PURPLE)
+crashBtn.Visible = SETTINGS.flag("showCrashBtn", true)
+crashBtn.MouseButton1Click:Connect(function()
+	task.spawn(function()
+		local ok, err = pcall(function()
+			local backpack = player:FindFirstChild("Backpack") or player:WaitForChild("Backpack", 5)
+			local char = player.Character or player.CharacterAdded:Wait()
+			local hum = char and char:WaitForChild("Humanoid", 5)
+			if not backpack or not hum then return end
+
+			local compass = backpack:FindFirstChild("Compass")
+			if compass then
+				hum:EquipTool(compass)
+				task.wait(0.2)
+			end
+
+			local remotes = game:GetService("ReplicatedStorage"):WaitForChild("Remotes", 5)
+			if not remotes or not remotes:FindFirstChild("Compass") then return end
+			remotes.Compass:FireServer("Vote Map", 3)
+			task.wait(0.2)
+			remotes.Compass:FireServer("Vote Map", 4)
+
+			task.wait(0.2)
+			hum:UnequipTools()
+		end)
+		if not ok then WANDLOG.err("crash:", tostring(err)) end
+	end)
+end)
+local tpBtn = mkBtn("TP", UDim2.fromOffset(88, 40), UDim2.new(1, -100, 0.55, -48), gui, COL.PURPLE)
 tpBtn.Visible = false
-local flyBtn = mkBtn("Fly: OFF", UDim2.fromOffset(88, 40), UDim2.new(1, -100, 0.55, 0), gui, OFF)
-local emotesBtn = mkBtn("Emotes", UDim2.fromOffset(88, 40), UDim2.new(1, -100, 0.55, 48), gui, PURPLE)
-local playersBtn = mkBtn("Players", UDim2.fromOffset(88, 40), UDim2.new(1, -100, 0.55, 96), gui, PURPLE)
-local chatBtn = mkBtn("Chat", UDim2.fromOffset(88, 40), UDim2.new(1, -100, 0.55, 144), gui, PURPLE)
+local flyBtn = mkBtn("Fly: OFF", UDim2.fromOffset(88, 40), UDim2.new(1, -100, 0.55, 0), gui, COL.OFF)
+local emotesBtn = mkBtn("Emotes", UDim2.fromOffset(88, 40), UDim2.new(1, -100, 0.55, 48), gui, COL.PURPLE)
+local playersBtn = mkBtn("Players", UDim2.fromOffset(88, 40), UDim2.new(1, -100, 0.55, 96), gui, COL.PURPLE)
+local chatBtn = mkBtn("Chat", UDim2.fromOffset(88, 40), UDim2.new(1, -100, 0.55, 144), gui, COL.PURPLE)
 tpBtn.MouseButton1Click:Connect(function()
 	if not waypointSet or not waypointPos then return end
 	local r = root()
@@ -1047,8 +1242,8 @@ end
 
 
 local function refreshFlyBtn()
-	flyBtn.Text = flyOn and "Fly: ON" or "Fly: OFF"
-	flyBtn.BackgroundColor3 = flyOn and ON or OFF
+	flyBtn.Text = MOV.fly and "Fly: ON" or "Fly: OFF"
+	flyBtn.BackgroundColor3 = MOV.fly and COL.ON or COL.OFF
 end
 flyBtn.MouseButton1Click:Connect(function()
 	toggleFly()
@@ -1059,24 +1254,24 @@ end)
 local panel = Instance.new("Frame")
 panel.Size = UDim2.fromOffset(340, 280)
 panel.Position = UDim2.new(0, 12, 0.55, -105)
-panel.BackgroundColor3 = BG
+panel.BackgroundColor3 = COL.BG
 panel.Visible = false
 panel.Parent = gui
 Instance.new("UICorner", panel).CornerRadius = UDim.new(0, 12)
 local pStroke = Instance.new("UIStroke", panel)
-pStroke.Color = PURPLE
+pStroke.Color = COL.PURPLE
 pStroke.Thickness = 1.5
 
 local header = Instance.new("Frame")
 header.Size = UDim2.new(1, 0, 0, 40)
-header.BackgroundColor3 = PANEL
+header.BackgroundColor3 = COL.PANEL
 header.BorderSizePixel = 0
 header.Parent = panel
 Instance.new("UICorner", header).CornerRadius = UDim.new(0, 12)
 local headerFix = Instance.new("Frame")
 headerFix.Size = UDim2.new(1, 0, 0, 12)
 headerFix.Position = UDim2.new(0, 0, 1, -12)
-headerFix.BackgroundColor3 = PANEL
+headerFix.BackgroundColor3 = COL.PANEL
 headerFix.BorderSizePixel = 0
 headerFix.Parent = header
 
@@ -1086,7 +1281,7 @@ title.Size = UDim2.new(1, -56, 1, 0)
 title.Position = UDim2.fromOffset(14, 0)
 title.Font = Enum.Font.GothamBold
 title.TextSize = 15
-title.TextColor3 = PURPLE
+title.TextColor3 = COL.PURPLE
 title.TextXAlignment = Enum.TextXAlignment.Left
 title.Text = "Speed / Jump"
 title.Parent = header
@@ -1094,11 +1289,11 @@ title.Parent = header
 local closeBtn = Instance.new("TextButton")
 closeBtn.Size = UDim2.fromOffset(52, 28)
 closeBtn.Position = UDim2.new(1, -60, 0.5, -14)
-closeBtn.BackgroundColor3 = PURPLE_DIM
+closeBtn.BackgroundColor3 = COL.PURPLE_DIM
 closeBtn.Text = "Close"
 closeBtn.TextSize = 12
 closeBtn.Font = Enum.Font.GothamBold
-closeBtn.TextColor3 = TEXT
+closeBtn.TextColor3 = COL.TEXT
 closeBtn.Parent = header
 Instance.new("UICorner", closeBtn).CornerRadius = UDim.new(0, 6)
 
@@ -1112,44 +1307,44 @@ tabBar.Parent = panel
 local mainTabBtn = Instance.new("TextButton")
 mainTabBtn.Size = UDim2.new(0.25, -3, 1, 0)
 mainTabBtn.Position = UDim2.fromOffset(0, 0)
-mainTabBtn.BackgroundColor3 = PURPLE
+mainTabBtn.BackgroundColor3 = COL.PURPLE
 mainTabBtn.Text = "Main"
 mainTabBtn.Font = Enum.Font.GothamBold
 mainTabBtn.TextSize = 12
-mainTabBtn.TextColor3 = TEXT
+mainTabBtn.TextColor3 = COL.TEXT
 mainTabBtn.Parent = tabBar
 Instance.new("UICorner", mainTabBtn).CornerRadius = UDim.new(0, 6)
 
 local wpTabBtn = Instance.new("TextButton")
 wpTabBtn.Size = UDim2.new(0.25, -3, 1, 0)
 wpTabBtn.Position = UDim2.new(0.25, 2, 0, 0)
-wpTabBtn.BackgroundColor3 = PANEL
+wpTabBtn.BackgroundColor3 = COL.PANEL
 wpTabBtn.Text = "Waypoint"
 wpTabBtn.Font = Enum.Font.GothamBold
 wpTabBtn.TextSize = 12
-wpTabBtn.TextColor3 = TEXT
+wpTabBtn.TextColor3 = COL.TEXT
 wpTabBtn.Parent = tabBar
 Instance.new("UICorner", wpTabBtn).CornerRadius = UDim.new(0, 6)
 
 local uiTabBtn = Instance.new("TextButton")
 uiTabBtn.Size = UDim2.new(0.25, -3, 1, 0)
 uiTabBtn.Position = UDim2.new(0.5, 2, 0, 0)
-uiTabBtn.BackgroundColor3 = PANEL
+uiTabBtn.BackgroundColor3 = COL.PANEL
 uiTabBtn.Text = "UI"
 uiTabBtn.Font = Enum.Font.GothamBold
 uiTabBtn.TextSize = 12
-uiTabBtn.TextColor3 = TEXT
+uiTabBtn.TextColor3 = COL.TEXT
 uiTabBtn.Parent = tabBar
 Instance.new("UICorner", uiTabBtn).CornerRadius = UDim.new(0, 6)
 
 local keysTabBtn = Instance.new("TextButton")
 keysTabBtn.Size = UDim2.new(0.25, -3, 1, 0)
 keysTabBtn.Position = UDim2.new(0.75, 2, 0, 0)
-keysTabBtn.BackgroundColor3 = PANEL
+keysTabBtn.BackgroundColor3 = COL.PANEL
 keysTabBtn.Text = "Keys"
 keysTabBtn.Font = Enum.Font.GothamBold
 keysTabBtn.TextSize = 12
-keysTabBtn.TextColor3 = TEXT
+keysTabBtn.TextColor3 = COL.TEXT
 keysTabBtn.Parent = tabBar
 Instance.new("UICorner", keysTabBtn).CornerRadius = UDim.new(0, 6)
 
@@ -1187,15 +1382,15 @@ local function field(labelText, y, default)
 	lab.Position = UDim2.fromOffset(14, y)
 	lab.Font = Enum.Font.GothamMedium
 	lab.TextSize = 12
-	lab.TextColor3 = TEXT
+	lab.TextColor3 = COL.TEXT
 	lab.TextXAlignment = Enum.TextXAlignment.Left
 	lab.Text = labelText
 	lab.Parent = mainPage
 	local box = Instance.new("TextBox")
 	box.Size = UDim2.new(1, -28, 0, 34)
 	box.Position = UDim2.fromOffset(14, y + 18)
-	box.BackgroundColor3 = PANEL
-	box.TextColor3 = TEXT
+	box.BackgroundColor3 = COL.PANEL
+	box.TextColor3 = COL.TEXT
 	box.PlaceholderColor3 = Color3.fromRGB(120, 110, 140)
 	box.Font = Enum.Font.Gotham
 	box.TextSize = 15
@@ -1203,7 +1398,7 @@ local function field(labelText, y, default)
 	box.ClearTextOnFocus = false
 	box.Parent = mainPage
 	Instance.new("UICorner", box).CornerRadius = UDim.new(0, 8)
-	Instance.new("UIStroke", box).Color = PURPLE_DIM
+	Instance.new("UIStroke", box).Color = COL.PURPLE_DIM
 	return box
 end
 
@@ -1213,62 +1408,62 @@ local jumpBox = field("Jump", 60, 50)
 local noclipBtn = Instance.new("TextButton")
 noclipBtn.Size = UDim2.new(0.48, -10, 0, 30)
 noclipBtn.Position = UDim2.fromOffset(14, 118)
-noclipBtn.BackgroundColor3 = OFF
+noclipBtn.BackgroundColor3 = COL.OFF
 noclipBtn.Text = "NoClip: OFF"
 noclipBtn.Font = Enum.Font.GothamBold
 noclipBtn.TextSize = 12
-noclipBtn.TextColor3 = TEXT
+noclipBtn.TextColor3 = COL.TEXT
 noclipBtn.Parent = mainPage
 Instance.new("UICorner", noclipBtn).CornerRadius = UDim.new(0, 8)
 
 local applyBtn = Instance.new("TextButton")
 applyBtn.Size = UDim2.new(0.48, -10, 0, 30)
 applyBtn.Position = UDim2.new(0.52, 0, 0, 118)
-applyBtn.BackgroundColor3 = PURPLE
+applyBtn.BackgroundColor3 = COL.PURPLE
 applyBtn.Text = "Apply"
 applyBtn.Font = Enum.Font.GothamBold
 applyBtn.TextSize = 13
-applyBtn.TextColor3 = TEXT
+applyBtn.TextColor3 = COL.TEXT
 applyBtn.Parent = mainPage
 Instance.new("UICorner", applyBtn).CornerRadius = UDim.new(0, 8)
 
 local antiVoidBtn = Instance.new("TextButton")
 antiVoidBtn.Size = UDim2.new(0.48, -10, 0, 30)
 antiVoidBtn.Position = UDim2.fromOffset(14, 152)
-antiVoidBtn.BackgroundColor3 = OFF
+antiVoidBtn.BackgroundColor3 = COL.OFF
 antiVoidBtn.Text = "AntiVoid: OFF"
 antiVoidBtn.Font = Enum.Font.GothamBold
 antiVoidBtn.TextSize = 12
-antiVoidBtn.TextColor3 = TEXT
+antiVoidBtn.TextColor3 = COL.TEXT
 antiVoidBtn.Parent = mainPage
 Instance.new("UICorner", antiVoidBtn).CornerRadius = UDim.new(0, 8)
 
 local antiFlingBtn = Instance.new("TextButton")
 antiFlingBtn.Size = UDim2.new(0.48, -10, 0, 30)
 antiFlingBtn.Position = UDim2.new(0.52, 0, 0, 152)
-antiFlingBtn.BackgroundColor3 = OFF
+antiFlingBtn.BackgroundColor3 = COL.OFF
 antiFlingBtn.Text = "AntiFling: OFF"
 antiFlingBtn.Font = Enum.Font.GothamBold
 antiFlingBtn.TextSize = 12
-antiFlingBtn.TextColor3 = TEXT
+antiFlingBtn.TextColor3 = COL.TEXT
 antiFlingBtn.Parent = mainPage
 Instance.new("UICorner", antiFlingBtn).CornerRadius = UDim.new(0, 8)
 
 
 local function refreshNoclipBtn()
-	noclipBtn.Text = noclipOn and "NoClip: ON" or "NoClip: OFF"
-	noclipBtn.BackgroundColor3 = noclipOn and ON or OFF
+	noclipBtn.Text = MOV.noclip and "NoClip: ON" or "NoClip: OFF"
+	noclipBtn.BackgroundColor3 = MOV.noclip and COL.ON or COL.OFF
 end
 noclipBtn.MouseButton1Click:Connect(function()
-	setNoclip(not noclipOn)
+	setNoclip(not MOV.noclip)
 	refreshNoclipBtn()
 end)
 
 local function refreshSafeBtns()
 	antiVoidBtn.Text = SAFE.antiVoid and "AntiVoid: ON" or "AntiVoid: OFF"
-	antiVoidBtn.BackgroundColor3 = SAFE.antiVoid and ON or OFF
+	antiVoidBtn.BackgroundColor3 = SAFE.antiVoid and COL.ON or COL.OFF
 	antiFlingBtn.Text = SAFE.antiFling and "AntiFling: ON" or "AntiFling: OFF"
-	antiFlingBtn.BackgroundColor3 = SAFE.antiFling and ON or OFF
+	antiFlingBtn.BackgroundColor3 = SAFE.antiFling and COL.ON or COL.OFF
 end
 antiVoidBtn.MouseButton1Click:Connect(function()
 	SAFE.antiVoid = not SAFE.antiVoid
@@ -1285,8 +1480,8 @@ refreshSafeBtns()
 local function doApply()
 	local s = tonumber(speedBox.Text)
 	local j = tonumber(jumpBox.Text)
-	if s then speedVal = math.max(0, s) speedBox.Text = tostring(speedVal) end
-	if j then jumpVal = math.max(0, j) jumpBox.Text = tostring(jumpVal) end
+	if s then MOV.speed = math.max(0, s) speedBox.Text = tostring(MOV.speed) end
+	if j then MOV.jump = math.max(0, j) jumpBox.Text = tostring(MOV.jump) end
 	applyStats()
 end
 applyBtn.MouseButton1Click:Connect(doApply)
@@ -1299,7 +1494,7 @@ hint.Size = UDim2.new(1, -28, 0, 22)
 hint.Position = UDim2.fromOffset(14, 186)
 hint.Font = Enum.Font.Gotham
 hint.TextSize = 10
-hint.TextColor3 = MUTED
+hint.TextColor3 = COL.MUTED
 hint.TextXAlignment = Enum.TextXAlignment.Left
 hint.TextWrapped = true
 hint.Text = "AntiVoid = TP last safe on fling · AntiFling = IY collide off + clamp"
@@ -1312,7 +1507,7 @@ wpStatus.Size = UDim2.new(1, -28, 0, 22)
 wpStatus.Position = UDim2.fromOffset(14, 4)
 wpStatus.Font = Enum.Font.Gotham
 wpStatus.TextSize = 11
-wpStatus.TextColor3 = MUTED
+wpStatus.TextColor3 = COL.MUTED
 wpStatus.TextXAlignment = Enum.TextXAlignment.Left
 wpStatus.Text = "No waypoint set"
 wpStatus.Parent = wpPage
@@ -1320,22 +1515,22 @@ wpStatus.Parent = wpPage
 local setWpBtn = Instance.new("TextButton")
 setWpBtn.Size = UDim2.new(0.48, -8, 0, 28)
 setWpBtn.Position = UDim2.fromOffset(14, 28)
-setWpBtn.BackgroundColor3 = PURPLE
+setWpBtn.BackgroundColor3 = COL.PURPLE
 setWpBtn.Text = "Set WP"
 setWpBtn.Font = Enum.Font.GothamBold
 setWpBtn.TextSize = 12
-setWpBtn.TextColor3 = TEXT
+setWpBtn.TextColor3 = COL.TEXT
 setWpBtn.Parent = wpPage
 Instance.new("UICorner", setWpBtn).CornerRadius = UDim.new(0, 6)
 
 local clearWpBtn = Instance.new("TextButton")
 clearWpBtn.Size = UDim2.new(0.48, -8, 0, 28)
 clearWpBtn.Position = UDim2.new(0.52, 0, 0, 28)
-clearWpBtn.BackgroundColor3 = RED
+clearWpBtn.BackgroundColor3 = COL.RED
 clearWpBtn.Text = "Clear"
 clearWpBtn.Font = Enum.Font.GothamBold
 clearWpBtn.TextSize = 12
-clearWpBtn.TextColor3 = TEXT
+clearWpBtn.TextColor3 = COL.TEXT
 clearWpBtn.Parent = wpPage
 Instance.new("UICorner", clearWpBtn).CornerRadius = UDim.new(0, 6)
 
@@ -1345,7 +1540,7 @@ radiusLab.Size = UDim2.new(0.4, 0, 0, 14)
 radiusLab.Position = UDim2.fromOffset(14, 62)
 radiusLab.Font = Enum.Font.GothamMedium
 radiusLab.TextSize = 11
-radiusLab.TextColor3 = TEXT
+radiusLab.TextColor3 = COL.TEXT
 radiusLab.TextXAlignment = Enum.TextXAlignment.Left
 radiusLab.Text = "Radius"
 radiusLab.Parent = wpPage
@@ -1353,8 +1548,8 @@ radiusLab.Parent = wpPage
 local radiusBox = Instance.new("TextBox")
 radiusBox.Size = UDim2.new(0.55, -10, 0, 26)
 radiusBox.Position = UDim2.new(0.4, 0, 0, 58)
-radiusBox.BackgroundColor3 = PANEL
-radiusBox.TextColor3 = TEXT
+radiusBox.BackgroundColor3 = COL.PANEL
+radiusBox.TextColor3 = COL.TEXT
 radiusBox.Font = Enum.Font.Gotham
 radiusBox.TextSize = 13
 radiusBox.Text = "300"
@@ -1365,22 +1560,22 @@ Instance.new("UICorner", radiusBox).CornerRadius = UDim.new(0, 6)
 local tornadoBtn = Instance.new("TextButton")
 tornadoBtn.Size = UDim2.new(0.48, -8, 0, 28)
 tornadoBtn.Position = UDim2.fromOffset(14, 92)
-tornadoBtn.BackgroundColor3 = OFF
+tornadoBtn.BackgroundColor3 = COL.OFF
 tornadoBtn.Text = "Tornado: OFF"
 tornadoBtn.Font = Enum.Font.GothamBold
 tornadoBtn.TextSize = 12
-tornadoBtn.TextColor3 = TEXT
+tornadoBtn.TextColor3 = COL.TEXT
 tornadoBtn.Parent = wpPage
 Instance.new("UICorner", tornadoBtn).CornerRadius = UDim.new(0, 6)
 
 local floatBtn = Instance.new("TextButton")
 floatBtn.Size = UDim2.new(0.48, -8, 0, 28)
 floatBtn.Position = UDim2.new(0.52, 0, 0, 92)
-floatBtn.BackgroundColor3 = OFF
+floatBtn.BackgroundColor3 = COL.OFF
 floatBtn.Text = "Float Me: OFF"
 floatBtn.Font = Enum.Font.GothamBold
 floatBtn.TextSize = 12
-floatBtn.TextColor3 = TEXT
+floatBtn.TextColor3 = COL.TEXT
 floatBtn.Parent = wpPage
 Instance.new("UICorner", floatBtn).CornerRadius = UDim.new(0, 6)
 
@@ -1390,28 +1585,28 @@ wpHint.Size = UDim2.new(1, -28, 0, 38)
 wpHint.Position = UDim2.fromOffset(14, 126)
 wpHint.Font = Enum.Font.Gotham
 wpHint.TextSize = 10
-wpHint.TextColor3 = MUTED
+wpHint.TextColor3 = COL.MUTED
 wpHint.TextXAlignment = Enum.TextXAlignment.Left
 wpHint.TextWrapped = true
-wpHint.Text = "Tornado = WP centre. Float Me = wand: click any part to stand on it."
+wpHint.Text = "Tornado = WP centre. Float Me = stand on a part. Fling Wand = click: fling on, click again: fling off."
 wpHint.Parent = wpPage
 
 local function refreshWpStatus()
 	if waypointSet and waypointPos then
 		wpStatus.Text = string.format("WP: %.0f, %.0f, %.0f", waypointPos.X, waypointPos.Y, waypointPos.Z)
-		wpStatus.TextColor3 = ON
+		wpStatus.TextColor3 = COL.ON
 	else
 		wpStatus.Text = "No waypoint set"
-		wpStatus.TextColor3 = MUTED
+		wpStatus.TextColor3 = COL.MUTED
 	end
 	refreshTpBtn()
 end
 
 local function refreshTornadoBtns()
-	tornadoBtn.Text = tornadoEnabled and "Tornado: ON" or "Tornado: OFF"
-	tornadoBtn.BackgroundColor3 = tornadoEnabled and ON or OFF
-	floatBtn.Text = floatAroundMe and "Float Me: ON" or "Float Me: OFF"
-	floatBtn.BackgroundColor3 = floatAroundMe and ON or OFF
+	tornadoBtn.Text = TOR.enabled and "Tornado: ON" or "Tornado: OFF"
+	tornadoBtn.BackgroundColor3 = TOR.enabled and COL.ON or COL.OFF
+	floatBtn.Text = TOR.float and "Float Me: ON" or "Float Me: OFF"
+	floatBtn.BackgroundColor3 = TOR.float and COL.ON or COL.OFF
 end
 
 setWpBtn.MouseButton1Click:Connect(function()
@@ -1431,10 +1626,10 @@ end)
 radiusBox.FocusLost:Connect(function()
 	local n = tonumber(radiusBox.Text)
 	if n and n > 0 then
-		tornadoRadius = math.clamp(n, 10, 2000)
-		radiusBox.Text = tostring(tornadoRadius)
+		TOR.radius = math.clamp(n, 10, 2000)
+		radiusBox.Text = tostring(TOR.radius)
 	else
-		radiusBox.Text = tostring(tornadoRadius)
+		radiusBox.Text = tostring(TOR.radius)
 	end
 end)
 
@@ -1443,10 +1638,10 @@ local function showMainTab()
 	wpPage.Visible = false
 	uiPage.Visible = false
 	keysPage.Visible = false
-		mainTabBtn.BackgroundColor3 = PURPLE
-	wpTabBtn.BackgroundColor3 = PANEL
-	uiTabBtn.BackgroundColor3 = PANEL
-	keysTabBtn.BackgroundColor3 = PANEL
+		mainTabBtn.BackgroundColor3 = COL.PURPLE
+	wpTabBtn.BackgroundColor3 = COL.PANEL
+	uiTabBtn.BackgroundColor3 = COL.PANEL
+	keysTabBtn.BackgroundColor3 = COL.PANEL
 end
 
 local function showWpTab()
@@ -1454,10 +1649,10 @@ local function showWpTab()
 	wpPage.Visible = true
 	uiPage.Visible = false
 	keysPage.Visible = false
-	mainTabBtn.BackgroundColor3 = PANEL
-	wpTabBtn.BackgroundColor3 = PURPLE
-	uiTabBtn.BackgroundColor3 = PANEL
-	keysTabBtn.BackgroundColor3 = PANEL
+	mainTabBtn.BackgroundColor3 = COL.PANEL
+	wpTabBtn.BackgroundColor3 = COL.PURPLE
+	uiTabBtn.BackgroundColor3 = COL.PANEL
+	keysTabBtn.BackgroundColor3 = COL.PANEL
 	refreshWpStatus()
 	refreshTornadoBtns()
 end
@@ -1467,10 +1662,10 @@ local function showUiTab()
 	wpPage.Visible = false
 	uiPage.Visible = true
 	keysPage.Visible = false
-	mainTabBtn.BackgroundColor3 = PANEL
-	wpTabBtn.BackgroundColor3 = PANEL
-	uiTabBtn.BackgroundColor3 = PURPLE
-	keysTabBtn.BackgroundColor3 = PANEL
+	mainTabBtn.BackgroundColor3 = COL.PANEL
+	wpTabBtn.BackgroundColor3 = COL.PANEL
+	uiTabBtn.BackgroundColor3 = COL.PURPLE
+	keysTabBtn.BackgroundColor3 = COL.PANEL
 end
 
 mainTabBtn.MouseButton1Click:Connect(showMainTab)
@@ -1481,7 +1676,7 @@ local function setOpen(state)
 	open = state
 	panel.Visible = open
 	toggle.Text = open and "Close" or "Open"
-	toggle.BackgroundColor3 = open and PURPLE_DIM or PURPLE
+	toggle.BackgroundColor3 = open and COL.PURPLE_DIM or COL.PURPLE
 end
 toggle.MouseButton1Click:Connect(function() setOpen(not open) end)
 closeBtn.MouseButton1Click:Connect(function() setOpen(false) end)
@@ -1490,22 +1685,22 @@ closeBtn.MouseButton1Click:Connect(function() setOpen(false) end)
 local emotePanel = Instance.new("Frame")
 emotePanel.Size = UDim2.fromOffset(340, 280)
 emotePanel.Position = UDim2.new(1, -360, 0.55, -160)
-emotePanel.BackgroundColor3 = BG
+emotePanel.BackgroundColor3 = COL.BG
 emotePanel.Visible = false
 emotePanel.Parent = gui
 Instance.new("UICorner", emotePanel).CornerRadius = UDim.new(0, 12)
-Instance.new("UIStroke", emotePanel).Color = PURPLE
+Instance.new("UIStroke", emotePanel).Color = COL.PURPLE
 
 local eHeader = Instance.new("Frame")
 eHeader.Size = UDim2.new(1, 0, 0, 40)
-eHeader.BackgroundColor3 = PANEL
+eHeader.BackgroundColor3 = COL.PANEL
 eHeader.BorderSizePixel = 0
 eHeader.Parent = emotePanel
 Instance.new("UICorner", eHeader).CornerRadius = UDim.new(0, 12)
 local eHeaderFix = Instance.new("Frame")
 eHeaderFix.Size = UDim2.new(1, 0, 0, 12)
 eHeaderFix.Position = UDim2.new(0, 0, 1, -12)
-eHeaderFix.BackgroundColor3 = PANEL
+eHeaderFix.BackgroundColor3 = COL.PANEL
 eHeaderFix.BorderSizePixel = 0
 eHeaderFix.Parent = eHeader
 
@@ -1515,7 +1710,7 @@ eTitle.Size = UDim2.new(1, -110, 1, 0)
 eTitle.Position = UDim2.fromOffset(14, 0)
 eTitle.Font = Enum.Font.GothamBold
 eTitle.TextSize = 15
-eTitle.TextColor3 = PURPLE
+eTitle.TextColor3 = COL.PURPLE
 eTitle.TextXAlignment = Enum.TextXAlignment.Left
 eTitle.Text = "Emotes"
 eTitle.Parent = eHeader
@@ -1523,11 +1718,11 @@ eTitle.Parent = eHeader
 local stopEmoteBtn = Instance.new("TextButton")
 stopEmoteBtn.Size = UDim2.fromOffset(48, 28)
 stopEmoteBtn.Position = UDim2.new(1, -108, 0.5, -14)
-stopEmoteBtn.BackgroundColor3 = RED
+stopEmoteBtn.BackgroundColor3 = COL.RED
 stopEmoteBtn.Text = "Stop"
 stopEmoteBtn.TextSize = 12
 stopEmoteBtn.Font = Enum.Font.GothamBold
-stopEmoteBtn.TextColor3 = TEXT
+stopEmoteBtn.TextColor3 = COL.TEXT
 stopEmoteBtn.Parent = eHeader
 Instance.new("UICorner", stopEmoteBtn).CornerRadius = UDim.new(0, 6)
 stopEmoteBtn.MouseButton1Click:Connect(stopEmote)
@@ -1535,11 +1730,11 @@ stopEmoteBtn.MouseButton1Click:Connect(stopEmote)
 local eClose = Instance.new("TextButton")
 eClose.Size = UDim2.fromOffset(48, 28)
 eClose.Position = UDim2.new(1, -56, 0.5, -14)
-eClose.BackgroundColor3 = PURPLE_DIM
+eClose.BackgroundColor3 = COL.PURPLE_DIM
 eClose.Text = "Close"
 eClose.TextSize = 12
 eClose.Font = Enum.Font.GothamBold
-eClose.TextColor3 = TEXT
+eClose.TextColor3 = COL.TEXT
 eClose.Parent = eHeader
 Instance.new("UICorner", eClose).CornerRadius = UDim.new(0, 6)
 
@@ -1555,11 +1750,11 @@ for i, def in ipairs({ { key = "all", label = "All" }, { key = "fav", label = "�
 	local b = Instance.new("TextButton")
 	b.Size = UDim2.new(1 / 2, -2, 1, 0)
 	b.Position = UDim2.new((i - 1) / 2, 1, 0, 0)
-	b.BackgroundColor3 = PANEL
+	b.BackgroundColor3 = COL.PANEL
 	b.Text = def.label
 	b.Font = Enum.Font.GothamBold
 	b.TextSize = 11
-	b.TextColor3 = MUTED
+	b.TextColor3 = COL.MUTED
 	b.Parent = emoteTabBar
 	Instance.new("UICorner", b).CornerRadius = UDim.new(0, 5)
 	emoteTabs[def.key] = b
@@ -1567,8 +1762,8 @@ end
 local function refreshEmoteTabs()
 	for key, b in pairs(emoteTabs) do
 		local on = (emoteTab == key)
-		b.BackgroundColor3 = on and PURPLE_DIM or PANEL
-		b.TextColor3 = on and TEXT or MUTED
+		b.BackgroundColor3 = on and COL.PURPLE_DIM or COL.PANEL
+		b.TextColor3 = on and COL.TEXT or COL.MUTED
 	end
 end
 refreshEmoteTabs()
@@ -1606,9 +1801,9 @@ loadEmoteFavs()
 local search = Instance.new("TextBox")
 search.Size = UDim2.new(1, -20, 0, 26)
 search.Position = UDim2.fromOffset(10, 68)
-search.BackgroundColor3 = PANEL
-search.TextColor3 = TEXT
-search.PlaceholderColor3 = MUTED
+search.BackgroundColor3 = COL.PANEL
+search.TextColor3 = COL.TEXT
+search.PlaceholderColor3 = COL.MUTED
 search.PlaceholderText = "Search emotes..."
 search.Font = Enum.Font.Gotham
 search.TextSize = 13
@@ -1623,7 +1818,7 @@ scroll.Position = UDim2.fromOffset(8, 100)
 scroll.BackgroundTransparency = 1
 scroll.BorderSizePixel = 0
 scroll.ScrollBarThickness = 4
-scroll.ScrollBarImageColor3 = PURPLE
+scroll.ScrollBarImageColor3 = COL.PURPLE
 scroll.CanvasSize = UDim2.new(0, 0, 0, 0)
 scroll.Parent = emotePanel
 
@@ -1649,14 +1844,14 @@ local function rebuildEmoteList(filter)
 			shown = shown + 1
 			local row = Instance.new("Frame")
 			row.Size = UDim2.new(1, -4, 0, 32)
-			row.BackgroundColor3 = PANEL
+			row.BackgroundColor3 = COL.PANEL
 			row.Parent = scroll
 			Instance.new("UICorner", row).CornerRadius = UDim.new(0, 6)
 
 			local b = Instance.new("TextButton")
 			b.Size = UDim2.new(1, -34, 1, 0)
 			b.BackgroundTransparency = 1
-			b.TextColor3 = TEXT
+			b.TextColor3 = COL.TEXT
 			b.Font = Enum.Font.Gotham
 			b.TextSize = 12
 			b.TextXAlignment = Enum.TextXAlignment.Left
@@ -1675,11 +1870,11 @@ local function rebuildEmoteList(filter)
 			local star = Instance.new("TextButton")
 			star.Size = UDim2.fromOffset(30, 32)
 			star.Position = UDim2.new(1, -32, 0, 0)
-			star.BackgroundColor3 = fav and PURPLE_DIM or BG
+			star.BackgroundColor3 = fav and COL.PURPLE_DIM or COL.BG
 			star.Text = "⭐"
 			star.TextSize = 13
 			star.Font = Enum.Font.GothamBold
-			star.TextColor3 = TEXT
+			star.TextColor3 = COL.TEXT
 			star.Parent = row
 			Instance.new("UICorner", star).CornerRadius = UDim.new(0, 6)
 			star.MouseButton1Click:Connect(function()
@@ -1699,7 +1894,7 @@ local function rebuildEmoteList(filter)
 		hint.BackgroundTransparency = 1
 		hint.Font = Enum.Font.Gotham
 		hint.TextSize = 12
-		hint.TextColor3 = MUTED
+		hint.TextColor3 = COL.MUTED
 		hint.TextWrapped = true
 		hint.Text = (emoteTab == "fav")
 			and "No favorite emotes yet - tap ⭐ on any emote to save it here."
@@ -1733,7 +1928,7 @@ end
 local function setEmotesOpen(state)
 	emotesOpen = state
 	emotePanel.Visible = emotesOpen
-	emotesBtn.BackgroundColor3 = emotesOpen and PURPLE_DIM or PURPLE
+	emotesBtn.BackgroundColor3 = emotesOpen and COL.PURPLE_DIM or COL.PURPLE
 end
 emotesBtn.MouseButton1Click:Connect(function()
 	local willOpen = not emotesOpen
@@ -1753,22 +1948,22 @@ end)
 local plrPanel = Instance.new("Frame")
 plrPanel.Size = UDim2.fromOffset(340, 280)
 plrPanel.Position = UDim2.new(1, -360, 0.55, -160)
-plrPanel.BackgroundColor3 = BG
+plrPanel.BackgroundColor3 = COL.BG
 plrPanel.Visible = false
 plrPanel.Parent = gui
 Instance.new("UICorner", plrPanel).CornerRadius = UDim.new(0, 12)
-Instance.new("UIStroke", plrPanel).Color = PURPLE
+Instance.new("UIStroke", plrPanel).Color = COL.PURPLE
 
 local pHeader = Instance.new("Frame")
 pHeader.Size = UDim2.new(1, 0, 0, 40)
-pHeader.BackgroundColor3 = PANEL
+pHeader.BackgroundColor3 = COL.PANEL
 pHeader.BorderSizePixel = 0
 pHeader.Parent = plrPanel
 Instance.new("UICorner", pHeader).CornerRadius = UDim.new(0, 12)
 local pHeaderFix = Instance.new("Frame")
 pHeaderFix.Size = UDim2.new(1, 0, 0, 12)
 pHeaderFix.Position = UDim2.new(0, 0, 1, -12)
-pHeaderFix.BackgroundColor3 = PANEL
+pHeaderFix.BackgroundColor3 = COL.PANEL
 pHeaderFix.BorderSizePixel = 0
 pHeaderFix.Parent = pHeader
 
@@ -1778,7 +1973,7 @@ pTitle.Size = UDim2.new(1, -60, 1, 0)
 pTitle.Position = UDim2.fromOffset(14, 0)
 pTitle.Font = Enum.Font.GothamBold
 pTitle.TextSize = 15
-pTitle.TextColor3 = PURPLE
+pTitle.TextColor3 = COL.PURPLE
 pTitle.TextXAlignment = Enum.TextXAlignment.Left
 pTitle.Text = "Players"
 pTitle.Parent = pHeader
@@ -1786,11 +1981,11 @@ pTitle.Parent = pHeader
 local pClose = Instance.new("TextButton")
 pClose.Size = UDim2.fromOffset(48, 28)
 pClose.Position = UDim2.new(1, -56, 0.5, -14)
-pClose.BackgroundColor3 = PURPLE_DIM
+pClose.BackgroundColor3 = COL.PURPLE_DIM
 pClose.Text = "Close"
 pClose.TextSize = 12
 pClose.Font = Enum.Font.GothamBold
-pClose.TextColor3 = TEXT
+pClose.TextColor3 = COL.TEXT
 pClose.Parent = pHeader
 Instance.new("UICorner", pClose).CornerRadius = UDim.new(0, 6)
 
@@ -1804,9 +1999,9 @@ listPage.Parent = plrPanel
 local plrSearch = Instance.new("TextBox")
 plrSearch.Size = UDim2.new(1, -20, 0, 30)
 plrSearch.Position = UDim2.fromOffset(10, 8)
-plrSearch.BackgroundColor3 = PANEL
-plrSearch.TextColor3 = TEXT
-plrSearch.PlaceholderColor3 = MUTED
+plrSearch.BackgroundColor3 = COL.PANEL
+plrSearch.TextColor3 = COL.TEXT
+plrSearch.PlaceholderColor3 = COL.MUTED
 plrSearch.PlaceholderText = "Search players..."
 plrSearch.Font = Enum.Font.Gotham
 plrSearch.TextSize = 13
@@ -1821,7 +2016,7 @@ plrScroll.Position = UDim2.fromOffset(8, 44)
 plrScroll.BackgroundTransparency = 1
 plrScroll.BorderSizePixel = 0
 plrScroll.ScrollBarThickness = 4
-plrScroll.ScrollBarImageColor3 = PURPLE
+plrScroll.ScrollBarImageColor3 = COL.PURPLE
 plrScroll.Parent = listPage
 local plrLayout = Instance.new("UIListLayout")
 plrLayout.Padding = UDim.new(0, 4)
@@ -1838,11 +2033,11 @@ actPage.Parent = plrPanel
 local backBtn = Instance.new("TextButton")
 backBtn.Size = UDim2.fromOffset(70, 28)
 backBtn.Position = UDim2.fromOffset(10, 8)
-backBtn.BackgroundColor3 = PURPLE_DIM
+backBtn.BackgroundColor3 = COL.PURPLE_DIM
 backBtn.Text = "← Back"
 backBtn.TextSize = 12
 backBtn.Font = Enum.Font.GothamBold
-backBtn.TextColor3 = TEXT
+backBtn.TextColor3 = COL.TEXT
 backBtn.Parent = actPage
 Instance.new("UICorner", backBtn).CornerRadius = UDim.new(0, 6)
 
@@ -1852,7 +2047,7 @@ selectedLbl.Size = UDim2.new(1, -90, 0, 28)
 selectedLbl.Position = UDim2.fromOffset(88, 8)
 selectedLbl.Font = Enum.Font.GothamMedium
 selectedLbl.TextSize = 12
-selectedLbl.TextColor3 = ON
+selectedLbl.TextColor3 = COL.ON
 selectedLbl.TextXAlignment = Enum.TextXAlignment.Left
 selectedLbl.Text = ""
 selectedLbl.Parent = actPage
@@ -1863,7 +2058,7 @@ actHint.Size = UDim2.new(1, -20, 0, 18)
 actHint.Position = UDim2.fromOffset(10, 42)
 actHint.Font = Enum.Font.Gotham
 actHint.TextSize = 11
-actHint.TextColor3 = MUTED
+actHint.TextColor3 = COL.MUTED
 actHint.TextXAlignment = Enum.TextXAlignment.Left
 actHint.Text = "Tap again to toggle off · stack multiple"
 actHint.Parent = actPage
@@ -1874,7 +2069,7 @@ actScroll.Position = UDim2.fromOffset(8, 64)
 actScroll.BackgroundTransparency = 1
 actScroll.BorderSizePixel = 0
 actScroll.ScrollBarThickness = 4
-actScroll.ScrollBarImageColor3 = PURPLE
+actScroll.ScrollBarImageColor3 = COL.PURPLE
 actScroll.Parent = actPage
 local actLayout = Instance.new("UIListLayout")
 actLayout.Padding = UDim.new(0, 6)
@@ -1883,11 +2078,11 @@ actLayout.Parent = actScroll
 local stopTrollBtn = Instance.new("TextButton")
 stopTrollBtn.Size = UDim2.new(1, -20, 0, 34)
 stopTrollBtn.Position = UDim2.new(0, 10, 1, -44)
-stopTrollBtn.BackgroundColor3 = RED
+stopTrollBtn.BackgroundColor3 = COL.RED
 stopTrollBtn.Text = "Stop All Trolls"
 stopTrollBtn.Font = Enum.Font.GothamBold
 stopTrollBtn.TextSize = 13
-stopTrollBtn.TextColor3 = TEXT
+stopTrollBtn.TextColor3 = COL.TEXT
 stopTrollBtn.Parent = actPage
 Instance.new("UICorner", stopTrollBtn).CornerRadius = UDim.new(0, 8)
 stopTrollBtn.MouseButton1Click:Connect(function()
@@ -1918,10 +2113,10 @@ end
 function refreshActionButtons()
 	for mode, b in pairs(actionButtons) do
 		if activeTrolls[mode] then
-			b.BackgroundColor3 = ON
+			b.BackgroundColor3 = COL.ON
 			b.Text = "● " .. (b:GetAttribute("BaseName") or mode)
 		else
-			b.BackgroundColor3 = PANEL
+			b.BackgroundColor3 = COL.PANEL
 			b.Text = b:GetAttribute("BaseName") or mode
 		end
 	end
@@ -1938,8 +2133,8 @@ local function rebuildPlayers(filter)
 			if filter == "" or string.find(string.lower(label), filter, 1, true) then
 				local b = Instance.new("TextButton")
 				b.Size = UDim2.new(1, -4, 0, 34)
-				b.BackgroundColor3 = PANEL
-				b.TextColor3 = TEXT
+				b.BackgroundColor3 = COL.PANEL
+				b.TextColor3 = COL.TEXT
 				b.Font = Enum.Font.Gotham
 				b.TextSize = 13
 				b.TextXAlignment = Enum.TextXAlignment.Left
@@ -1965,8 +2160,8 @@ end)
 for _, act in ipairs(TROLL_ACTIONS) do
 	local b = Instance.new("TextButton")
 	b.Size = UDim2.new(1, -4, 0, 36)
-	b.BackgroundColor3 = PANEL
-	b.TextColor3 = TEXT
+	b.BackgroundColor3 = COL.PANEL
+	b.TextColor3 = COL.TEXT
 	b.Font = Enum.Font.GothamBold
 	b.TextSize = 13
 	b.Text = act.name
@@ -2004,7 +2199,7 @@ end)
 local function setPlayersOpen(state)
 	playersOpen = state
 	plrPanel.Visible = playersOpen
-	playersBtn.BackgroundColor3 = playersOpen and PURPLE_DIM or PURPLE
+	playersBtn.BackgroundColor3 = playersOpen and COL.PURPLE_DIM or COL.PURPLE
 	if playersOpen then
 		showListPage()
 		rebuildPlayers(plrSearch.Text)
@@ -2094,7 +2289,11 @@ TORN.applyRange = function(on)
 end
 
 TORN.version = 4
-if not getgenv().Network or getgenv().Network.Version ~= TORN.version then
+-- Network has to be a real reference from the first run, not a global that only
+-- existed after an earlier execution: on a fresh run it used to be nil here and
+-- every line below it died (that is the "script does nothing, no errors" bug)
+Network = getgenv().Network -- global on purpose: the chunk is at the 200-local limit
+if not Network or Network.Version ~= TORN.version then
 	if getgenv().Network and getgenv().Network.Conn then
 		pcall(function() getgenv().Network.Conn:Disconnect() end)
 	end
@@ -2105,6 +2304,7 @@ if not getgenv().Network or getgenv().Network.Version ~= TORN.version then
 		Velocity = Vector3.zero,
 		Conn = nil,
 	}
+	Network = getgenv().Network
 	Network.BaseParts = Network.Parts
 	Network.Orig = Network.Orig or {}
 	
@@ -2123,7 +2323,7 @@ if not getgenv().Network or getgenv().Network.Version ~= TORN.version then
 		end
 	end
 	local function keepOwnership()
-		if not tornadoEnabled then return end
+		if not TOR.enabled then return end
 		TORN.applyRange(true)
 		local char = player.Character
 		for part in pairs(Network.Parts) do
@@ -2156,9 +2356,9 @@ TORN.toast.AnchorPoint = Vector2.new(0.5, 0)
 TORN.toast.Position = UDim2.new(0.5, 0, 0, 78)
 TORN.toast.Size = UDim2.fromOffset(0, 0)
 TORN.toast.AutomaticSize = Enum.AutomaticSize.XY
-TORN.toast.BackgroundColor3 = PANEL
+TORN.toast.BackgroundColor3 = COL.PANEL
 TORN.toast.BackgroundTransparency = 0.05
-TORN.toast.TextColor3 = TEXT
+TORN.toast.TextColor3 = COL.TEXT
 TORN.toast.TextSize = 12
 TORN.toast.TextWrapped = true
 TORN.toast.TextXAlignment = Enum.TextXAlignment.Center
@@ -2170,7 +2370,7 @@ TORN.toast.ZIndex = 60
 TORN.toast.Parent = gui
 TORN.toast.Font = Enum.Font.GothamBold
 Instance.new("UICorner", TORN.toast).CornerRadius = UDim.new(0, 8)
-Instance.new("UIStroke", TORN.toast).Color = PURPLE
+Instance.new("UIStroke", TORN.toast).Color = COL.PURPLE
 TORN.toastPad = Instance.new("UIPadding", TORN.toast)
 TORN.toastPad.PaddingLeft = UDim.new(0, 14)
 TORN.toastPad.PaddingRight = UDim.new(0, 14)
@@ -2297,10 +2497,10 @@ local function updateStatsLabel()
 	local w = TORN.stats.waiting
 	if w > 0 then
 		wpHint.Text = string.format("🌪 %d parts spinning · %d waiting for ownership", g, w)
-		wpHint.TextColor3 = MUTED
+		wpHint.TextColor3 = COL.MUTED
 	else
-		wpHint.Text = string.format("🌪 %d parts spinning · %d studs/s", g, math.floor(tornadoRotSpeed))
-		wpHint.TextColor3 = ON
+		wpHint.Text = string.format("🌪 %d parts spinning · %d studs/s", g, math.floor(TOR.rot))
+		wpHint.TextColor3 = COL.ON
 	end
 end
 
@@ -2309,10 +2509,10 @@ local function stepTornado(dt)
 	if not center then return end
 	dt = math.clamp(dt, 1 / 240, 1 / 15)
 
-	local baseR = math.max(tornadoRadius, 8)
-	local height = math.max(tornadoHeight, 10)
-	local spin = math.max(tornadoRotSpeed, 0) 
-	local pull = math.max(tornadoAttract, 1) 
+	local baseR = math.max(TOR.radius, 8)
+	local height = math.max(TOR.height, 10)
+	local spin = math.max(TOR.rot, 0) 
+	local pull = math.max(TOR.attract, 1) 
 
 	local grabbed, waiting, found = 0, 0, 0
 	local now = os.clock()
@@ -2394,7 +2594,7 @@ local function stepTornado(dt)
 end
 
 local function startTornado()
-	if tornadoEnabled then return end
+	if TOR.enabled then return end
 	if not waypointSet or not waypointPos then
 		local r = root()
 		if r then
@@ -2405,17 +2605,17 @@ local function startTornado()
 	end
 	if not getTornadoCenter() then
 		wpStatus.Text = "Set a waypoint first"
-		wpStatus.TextColor3 = RED
+		wpStatus.TextColor3 = COL.RED
 		return
 	end
 
-	tornadoEnabled = true
+	TOR.enabled = true
 	refreshTornadoBtns()
 	pcall(scanAndClaim)
 	showToast(string.format("🌪 Tornado ON — %d parts found, claiming map-wide…", TORN.stats.found), 3)
 
 	task.spawn(function()
-		while tornadoEnabled do
+		while TOR.enabled do
 			pcall(scanAndClaim)
 			task.wait(TORN.claimInterval)
 		end
@@ -2423,9 +2623,9 @@ local function startTornado()
 
 	if TORN.addConn then pcall(function() TORN.addConn:Disconnect() end) end
 	TORN.addConn = workspace.DescendantAdded:Connect(function(inst)
-		if tornadoEnabled and inst:IsA("BasePart") then
+		if TOR.enabled and inst:IsA("BasePart") then
 			task.defer(function()
-				if tornadoEnabled then claimPart(inst) end
+				if TOR.enabled then claimPart(inst) end
 			end)
 		end
 	end)
@@ -2434,7 +2634,7 @@ local function startTornado()
 	local toastAccum = 0
 	if tornadoConn then pcall(function() tornadoConn:Disconnect() end) end
 	tornadoConn = RunService.Heartbeat:Connect(function()
-		if not tornadoEnabled then return end
+		if not TOR.enabled then return end
 		local now = os.clock()
 		local dt = now - last
 		last = now
@@ -2448,7 +2648,7 @@ local function startTornado()
 end
 
 local function stopTornado()
-	tornadoEnabled = false
+	TOR.enabled = false
 	if tornadoConn then
 		tornadoConn:Disconnect()
 		tornadoConn = nil
@@ -2484,16 +2684,16 @@ local function stopTornado()
 	end
 	
 	
-	if not floatAroundMe then TORN.applyRange(false) end
+	if not TOR.float then TORN.applyRange(false) end
 	pcall(function() player.ReplicationFocus = nil end)
-	wpHint.Text = "Tornado = WP centre. Float Me = wand: click any part to stand on it."
-	wpHint.TextColor3 = MUTED
+	wpHint.Text = "Tornado = WP centre. Float Me = stand on a part. Fling Wand = click: fling on, click again: fling off."
+	wpHint.TextColor3 = COL.MUTED
 	showToast(string.format("🌪 Tornado off — %d parts released", TORN.stats.grabbed), 2.5)
 	refreshTornadoBtns()
 end
 
 tornadoBtn.MouseButton1Click:Connect(function()
-	if tornadoEnabled then
+	if TOR.enabled then
 		stopTornado()
 	else
 		startTornado()
@@ -2537,6 +2737,7 @@ function RIDE.release(restore)
 	local part, orig = RIDE.part, RIDE.orig
 	RIDE.part, RIDE.rot, RIDE.halfY, RIDE.orig = nil, nil, 0, nil
 	RIDE.attached = false
+	RIDE.claimAt = nil
 	if part and part.Parent then
 		pcall(function()
 			part.AssemblyLinearVelocity = Vector3.zero
@@ -2595,7 +2796,7 @@ function RIDE.aim()
 end
 
 function RIDE.pick()
-	if not floatAroundMe then return end
+	if not TOR.float then return end
 	local part = RIDE.aim()
 	local usable, why = RIDE.validPart(part)
 	if not usable then
@@ -2631,11 +2832,27 @@ function RIDE.step(dt)
 		RIDE.part, RIDE.rot, RIDE.halfY, RIDE.orig = nil, nil, 0, nil
 		RIDE.attached = false
 		wpStatus.Text = "The part you were on is gone"
-		wpStatus.TextColor3 = MUTED
+		wpStatus.TextColor3 = COL.MUTED
 		return
 	end
 	
 	if TORN.AssemblyInCharacter(part, char) then return end
+
+	-- parts get handed back to their old owner / the server all the time, which is
+	-- why the part used to slide out from under you. Keep re-claiming it and keep
+	-- it unanchored so the velocity loop below is always actually applied.
+	local now = os.clock()
+	if not RIDE.claimAt or now - RIDE.claimAt > 0.25 then
+		RIDE.claimAt = now
+		pcall(function() part.Anchored = false end)
+		pcall(function() part.CanCollide = true end)
+		if typeof(part.SetNetworkOwner) == "function" then
+			pcall(function() part:SetNetworkOwner(player) end)
+		end
+		if Network and Network.RetainPart then
+			pcall(function() Network.RetainPart(part) end)
+		end
+	end
 
 	if not RIDE.attached then
 		
@@ -2648,7 +2865,7 @@ function RIDE.step(dt)
 		pcall(function() part.CFrame = CFrame.new(pos) * RIDE.rot end)
 		pcall(function() part.AssemblyLinearVelocity = Vector3.zero end)
 		wpStatus.Text = "Standing on: " .. part.Name
-		wpStatus.TextColor3 = ON
+		wpStatus.TextColor3 = COL.ON
 		return
 	end
 
@@ -2670,27 +2887,25 @@ function RIDE.step(dt)
 end
 
 function RIDE.buildTool()
-	if not floatAroundMe then return end
+	if not TOR.float then return end
 	if RIDE.tool and RIDE.tool.Parent then return end
 	local backpack = player:FindFirstChildOfClass("Backpack")
 	if not backpack then return end
 	local tool = Instance.new("Tool")
-	tool.Name = "Part Wand"
+	tool.Name = "Float Me Wand"
 	tool.ToolTip = "Click a part to stand on it"
 	tool.CanBeDropped = false
 	local handle = Instance.new("Part")
 	handle.Name = "Handle"
-	handle.Size = Vector3.new(0.18, 0.18, 2.2)
-	handle.Material = Enum.Material.Neon
-	handle.Color = PURPLE
 	handle.CanCollide = false
 	handle.CanTouch = false
 	handle.Massless = true
 	handle.TopSurface = Enum.SurfaceType.Smooth
 	handle.BottomSurface = Enum.SurfaceType.Smooth
 	handle.Parent = tool
+	dressWand(tool, handle, WAND_LOOKS.float)
 	local light = Instance.new("PointLight")
-	light.Color = PURPLE
+	light.Color = COL.PURPLE
 	light.Brightness = 2
 	light.Range = 10
 	light.Parent = handle
@@ -2700,42 +2915,1025 @@ function RIDE.buildTool()
 end
 
 function RIDE.setFloat(on)
-	if floatAroundMe == on then return end
-	floatAroundMe = on
+	if TOR.float == on then return end
+	TOR.float = on
 	if on then
-		if not tornadoEnabled and not TORN.savedRange then TORN.applyRange(true) end
+		if not TOR.enabled and not TORN.savedRange then TORN.applyRange(true) end
 		RIDE.buildTool()
-		showToast("🪄 Part Wand added — equip it and click a part", 4)
+		showToast("🪄 Float Me Wand added — equip it and click a part", 4)
 	else
 		RIDE.release(true)
 		if RIDE.tool then
 			pcall(function() RIDE.tool:Destroy() end)
 			RIDE.tool = nil
 		end
-		if not tornadoEnabled then TORN.applyRange(false) end
+		if not TOR.enabled then TORN.applyRange(false) end
 		refreshWpStatus()
 		showToast("Float Me off — part released", 2.5)
 	end
 	refreshTornadoBtns()
 end
 
-floatBtn.MouseButton1Click:Connect(function() RIDE.setFloat(not floatAroundMe) end)
+floatBtn.MouseButton1Click:Connect(function() RIDE.setFloat(not TOR.float) end)
 
 
 RunService.Heartbeat:Connect(function()
 	local now = os.clock()
 	local dt = now - (RIDE.last or now)
 	RIDE.last = now
-	if not floatAroundMe then return end
-	if not tornadoEnabled and not TORN.savedRange then TORN.applyRange(true) end
+	if not TOR.float then return end
+	if not TOR.enabled and not TORN.savedRange then TORN.applyRange(true) end
 	RIDE.step(dt)
 end)
 
 player.CharacterAdded:Connect(function()
 	task.delay(1, function()
-		if floatAroundMe then RIDE.buildTool() end
+		if TOR.float then RIDE.buildTool() end
 	end)
 end)
+
+
+--------------------------------------------------------------------------
+-- TORNADO WAND — click an actual player and they get flung on the spot.
+--
+-- Why it is built this way (network ownership, from Roblox's own security
+-- docs + the way working fling scripts behave):
+--   * A client cannot replicate new instances, and it cannot move a part
+--     that the server has not given it network ownership of. Only property
+--     changes on parts the client owns are trusted by the server.
+--   * Roblox docs: a client owning an assembly may "set part velocities to
+--     extreme values ... which can interfere with the physics of other
+--     unanchored parts/assemblies, even those that are not owned by the
+--     exploiter. This is often used to fling other player characters."
+--   * So this wand stacks the three things that actually do something:
+--       1. a real ownership grab (SimulationRadius + the victim's radius
+--          zeroed, same trick the tornado already uses), so the props
+--          around the victim become ours to throw,
+--       2. our OWN character assembly - which we always own - slammed
+--          through the victim's body on contact frames,
+--       3. every claimable prop within the radius hurled into them.
+--   * Nothing is faked: parts we do not own are simply not moved, and the
+--     victim's own parts only get direct velocity if we really hold
+--     ownership of them (some games do let that happen).
+--   * Targeting is real-player only: a cursor ray that may not pass through
+--     a wall, then a small on-screen snap. Terrain, random parts, NPC rigs
+--     and anchored props can never be flung by accident.
+--------------------------------------------------------------------------
+do
+	local flingBtn = Instance.new("TextButton")
+	flingBtn.Size = UDim2.new(1, -28, 0, 28)
+	flingBtn.Position = UDim2.fromOffset(14, 168)
+	flingBtn.BackgroundColor3 = COL.OFF
+	flingBtn.Text = "Fling Wand: OFF"
+	flingBtn.Font = Enum.Font.GothamBold
+	flingBtn.TextSize = 12
+	flingBtn.TextColor3 = COL.TEXT
+	flingBtn.Parent = wpPage
+	Instance.new("UICorner", flingBtn).CornerRadius = UDim.new(0, 6)
+
+	FLING.on = false
+	FLING.tool = nil
+	FLING.busy = false
+	FLING.undo = {}
+	FLING.selfOrig = nil
+	FLING.selfParts = nil
+	FLING.stolenRange = nil
+	FLING.fov = 90          -- pixels: how close the cursor must be to snap onto a player
+	FLING.reach = 2000      -- studs: cursor ray length
+	FLING.radius = 30       -- studs: how far around the victim parts are grabbed
+	-- numbers taken from the fling scripts that actually work today (devforum 2026:
+	-- an owner client "can set part velocities to extreme values, which can
+	-- interfere with the physics of other unanchored parts/assemblies, even those
+	-- that are not owned by the exploiter ... often used to fling characters")
+	FLING.speed = 300       -- studs/s our body actually flies at them
+	FLING.impact = 9000     -- studs/s burst while our body is in contact with them
+	FLING.propPower = 12000 -- studs/s given to the props thrown at the victim
+	FLING.spin = 60000      -- rad/s of spin for the props we throw
+	FLING.spinSpeed = 10000 -- rad/s on our own root during the hit
+	FLING.kickUp = 900      -- upward part of the hit
+	FLING.stopDist = 3      -- studs from them where the hit fires
+	FLING.impactFrames = 2  -- contact frames at full power
+	FLING.maxFrames = 150   -- safety cap on flight frames
+	FLING.hold = 1.5        -- and on flight seconds
+	FLING.stay = true       -- stop where we land and keep that spot
+
+	-- FLING SAVE is void-rescue only. Client health changes are NOT replicated
+	-- (Humanoid.Health: "This property is not replicated"), so there is no health
+	-- clamp here any more; the save only moves you if you end up in the void.
+	FLING.save = true
+	pcall(function()
+		if type(getgenv().TORNADO_WAND_SAVE) == "boolean" then
+			FLING.save = getgenv().TORNADO_WAND_SAVE
+		end
+	end)
+
+	-- which real player owns this part? (nil for props, terrain, NPCs, ourselves)
+	function FLING.playerFrom(inst)
+		if not inst then return nil end
+		for _, plr in ipairs(Players:GetPlayers()) do
+			local char = plr.Character
+			if plr ~= player and char and inst:IsDescendantOf(char) then
+				return plr, char
+			end
+		end
+		-- nested rigs / accessories parented outside the character model
+		local node = inst
+		while node and node ~= workspace do
+			if node:IsA("Model") then
+				local ok, plr = pcall(function() return Players:GetPlayerFromCharacter(node) end)
+				if ok and plr and plr ~= player then return plr, node end
+			end
+			node = node.Parent
+		end
+		return nil
+	end
+
+	function FLING.validTarget(plr)
+		local char = plr and plr.Character
+		if not char or not char.Parent then return false, "that player has no character loaded" end
+		local hum = char:FindFirstChildOfClass("Humanoid")
+		local hrp = char:FindFirstChild("HumanoidRootPart") or char:FindFirstChild("Torso")
+		if not hum or not hrp then return false, "that player has no loaded body" end
+		if hum.Health <= 0 then return false, "that player is dead" end
+		return true
+	end
+
+	-- the actual player under the cursor. Occlusion-aware, so a wall still blocks us,
+	-- but a hat / limb / thin prop can never steal the click from the player.
+	function FLING.pick()
+		local cam = workspace.CurrentCamera
+		if not cam then return nil end
+		local cursor = UIS:GetMouseLocation()
+		local ray = cam:ViewportPointToRay(cursor.X, cursor.Y)
+
+		local chars = {}
+		for _, plr in ipairs(Players:GetPlayers()) do
+			if plr ~= player and plr.Character then
+				chars[#chars + 1] = plr.Character
+			end
+		end
+		if #chars == 0 then return nil end
+
+		-- 1. how far the cursor line can travel before it hits something solid
+		local occ = RaycastParams.new()
+		occ.FilterType = Enum.RaycastFilterType.Exclude
+		local ignore = {}
+		if player.Character then ignore[#ignore + 1] = player.Character end
+		if FLING.tool then ignore[#ignore + 1] = FLING.tool end
+		if RIDE.tool then ignore[#ignore + 1] = RIDE.tool end
+		occ.FilterDescendantsInstances = ignore
+		occ.IgnoreWater = true
+		local wallHit = workspace:Raycast(ray.Origin, ray.Direction * FLING.reach, occ)
+		local limit = wallHit and wallHit.Distance or FLING.reach
+
+		-- 2. first real player along the cursor line, never past that solid thing
+		local inc = RaycastParams.new()
+		inc.FilterType = Enum.RaycastFilterType.Include
+		inc.FilterDescendantsInstances = chars
+		local hit = workspace:Raycast(ray.Origin, ray.Direction * (limit + 0.5), inc)
+		if hit then
+			local plr = FLING.playerFrom(hit.Instance)
+			if plr then return plr end
+		end
+
+		-- 3. clicked a limb / hat dead on
+		if wallHit then
+			local plr = FLING.playerFrom(wallHit.Instance)
+			if plr then return plr end
+		end
+
+		-- 4. small snap: nearest visible player within FLING.fov pixels of the cursor
+		local camPos = cam.CFrame.Position
+		local best, bestD = nil, FLING.fov
+		for _, plr in ipairs(Players:GetPlayers()) do
+			local char = plr.Character
+			local hrp = char and (char:FindFirstChild("HumanoidRootPart") or char:FindFirstChild("Torso"))
+			local hum = char and char:FindFirstChildOfClass("Humanoid")
+			if plr ~= player and hrp and hum and hum.Health > 0 then
+				local screen, onScreen = cam:WorldToViewportPoint(hrp.Position)
+				local camDist = (hrp.Position - camPos).Magnitude
+				if onScreen and camDist <= limit + 0.5 then
+					local d = (Vector2.new(screen.X, screen.Y) - cursor).Magnitude
+					if d < bestD then
+						best, bestD = plr, d
+					end
+				end
+			end
+		end
+		return best
+	end
+
+	-- do we really hold this part? true = ours, false = someone else's, nil = unknown/auto
+	function FLING.owns(part)
+		local ok, owner = pcall(function() return part:GetNetworkOwner() end)
+		if not ok or owner == nil then return nil end
+		return owner == player
+	end
+
+	function FLING.remember(part)
+		if FLING.undo[part] then return end
+		local rec = { collide = part.CanCollide }
+		local okt, touch = pcall(function() return part.CanTouch end)
+		if okt then rec.touch = touch end
+		pcall(function() rec.vel = part.AssemblyLinearVelocity end)
+		pcall(function() rec.av = part.AssemblyAngularVelocity end)
+		pcall(function() rec.massless = part.Massless end)
+		FLING.undo[part] = rec
+	end
+
+	-- The wand only ever moves OUR OWN body, so it deliberately touches nothing
+	-- shared: no settings().Physics changes, no SimulationRadius on other players,
+	-- no TORN.applyRange. That global poking is what used to break the tornado and
+	-- Float Me part features the moment the wand ran or was switched off.
+	function FLING.grab(on)
+		if on then return end
+		-- nothing was ever taken, so there is nothing to hand back
+		FLING.stolenRange = nil
+	end
+
+	-- every unanchored prop near the victim that is not somebody's body or tool
+	function FLING.collect(center, radius)
+		local list = {}
+		local chars = {}
+		for _, plr in ipairs(Players:GetPlayers()) do
+			if plr.Character then chars[plr.Character] = true end
+		end
+		for _, inst in ipairs(workspace:GetDescendants()) do
+			if inst:IsA("BasePart") and not inst.Anchored and inst.Parent then
+				local keep = true
+				local node = inst
+				while node and node ~= workspace do
+					if chars[node] then keep = false break end
+					if node ~= inst and node:FindFirstChildOfClass("Humanoid") then keep = false break end
+					if node:IsA("Tool") or node:IsA("Accessory") then keep = false break end
+					node = node.Parent
+				end
+				if keep and (inst.Position - center).Magnitude <= radius then
+					list[#list + 1] = inst
+				end
+			end
+		end
+		return list
+	end
+
+	-- throw the grabbed props straight into the victim
+	function FLING.storm(pool, center)
+		if not pool then return end
+		for _, part in ipairs(pool) do
+			if part.Parent and not part.Anchored and FLING.owns(part) ~= false then
+				FLING.remember(part)
+				local delta = center - part.Position
+				local dist = delta.Magnitude
+				local dir = dist > 0.05 and (delta / dist) or Vector3.new(0, 1, 0)
+				pcall(function() part.CanCollide = true end)
+				pcall(function() part.CanTouch = true end)
+				pcall(function() part.Massless = false end)
+				pcall(function()
+					part.CustomPhysicalProperties = PhysicalProperties.new(100, 0.35, 0, 1, 1)
+				end)
+				pcall(function()
+					part.AssemblyLinearVelocity = dir * FLING.propPower
+						+ Vector3.new(0, FLING.propPower * 0.45, 0)
+				end)
+				pcall(function()
+					part.AssemblyAngularVelocity = Vector3.new(
+						(math.random() - 0.5) * FLING.spin,
+						(math.random() - 0.5) * FLING.spin,
+						(math.random() - 0.5) * FLING.spin
+					)
+				end)
+			end
+		end
+	end
+
+	-- direct hit: only touches the victim's parts when they really are ours
+	function FLING.direct(char, victimHRP)
+		local r = root()
+		for _, part in ipairs(char:GetDescendants()) do
+			if part:IsA("BasePart") and FLING.owns(part) == true then
+				-- deliberately not remembered: nothing of theirs is rewritten later
+				local dir = r and (part.Position - r.Position) or Vector3.new(0, 1, 0)
+				if dir.Magnitude < 0.1 then dir = Vector3.new(0, 1, 0) end
+				dir = dir.Unit
+				pcall(function()
+					part.AssemblyLinearVelocity = dir * FLING.impact + Vector3.new(0, FLING.impact * 0.8, 0)
+				end)
+				pcall(function()
+					part.AssemblyAngularVelocity = Vector3.new(FLING.spin, FLING.spin, FLING.spin)
+				end)
+			end
+		end
+	end
+
+	-- FLING MY BODY AT THEM: no teleporting at all. Our own character (we own it, so
+	-- the server accepts its velocity) really flies to their position and collides
+	-- with them at extreme speed, then we cut the engine and stop where we are.
+	-- Returns true on the contact frames.
+	function FLING.launchStep(victimHRP)
+		local r = root()
+		if not r or not victimHRP or not victimHRP.Parent then return false end
+		if not FLING.selfOrig then
+			local vel = Vector3.zero
+			pcall(function() vel = r.AssemblyLinearVelocity end)
+			FLING.selfOrig = { cf = r.CFrame, vel = vel }
+		end
+		local delta = victimHRP.Position - r.Position
+		local dist = delta.Magnitude
+		local dir = dist > 0.1 and (delta / dist) or (FLING.dir or Vector3.new(1, 0, 0))
+		FLING.dir = dir
+		local spin = Vector3.new(FLING.spinSpeed, FLING.spinSpeed * 0.999, -FLING.spinSpeed)
+		for _, entry in ipairs(FLING.selfParts or {}) do
+			local p = entry.part
+			if p and p.Parent then
+				pcall(function() p.CanCollide = true end)
+				pcall(function() p.CanTouch = true end)
+			end
+		end
+
+		if dist > FLING.stopDist then
+			-- fly there for real, so the collision the server resolves is a real
+			-- one instead of a teleport it can ignore
+			local speed = math.min(FLING.speed, math.max(70, dist * 10))
+			pcall(function() r.AssemblyLinearVelocity = dir * speed end)
+			pcall(function() r.AssemblyAngularVelocity = spin end)
+			return false
+		end
+
+		-- contact: extreme velocity plus spin while our body is right in theirs
+		pcall(function()
+			r.AssemblyLinearVelocity = dir * FLING.impact + Vector3.new(0, FLING.kickUp, 0)
+		end)
+		pcall(function() r.AssemblyAngularVelocity = spin end)
+		return true
+	end
+
+	-- ground under a point that is safe to stand on (lava, magma and water are not)
+	function FLING.safeFloor(pos)
+		local ok, hit = pcall(function()
+			local params = RaycastParams.new()
+			params.FilterType = Enum.RaycastFilterType.Exclude
+			local ignore = {}
+			if player.Character then ignore[#ignore + 1] = player.Character end
+			params.FilterDescendantsInstances = ignore
+			params.IgnoreWater = true
+			return workspace:Raycast(pos + Vector3.new(0, 6, 0), Vector3.new(0, -600, 0), params)
+		end)
+		if not ok or not hit then return nil end
+		local mat = hit.Material
+		if mat == Enum.Material.CrackedLava
+			or mat == Enum.Material.Water then
+			return nil
+		end
+		return hit.Position
+	end
+
+	-- last resort safe spot, e.g. the map's own spawn in a disaster game
+	function FLING.spawnSpot()
+		local ok, spawn = pcall(function()
+			return workspace:FindFirstChildWhichIsA("SpawnLocation", true)
+		end)
+		if ok and spawn and spawn:IsA("BasePart") then
+			return spawn.Position + Vector3.new(0, 4, 0)
+		end
+		return nil
+	end
+
+	-- the spot we snap back to the instant the fling ends
+	function FLING.saveHome()
+		FLING.homeCF = nil
+		local r = root()
+		local hum = humanoid()
+		if not r then return end
+		local cf = r.CFrame
+		local spin = cf - cf.Position
+		local pos = r.Position
+		local lift = 0.5
+		local mat = hum and hum.FloorMaterial or nil
+		local inHazard = mat == Enum.Material.CrackedLava or mat == Enum.Material.Water
+		local airborneByChoice = MOV.fly or (hum ~= nil and hum.Sit)
+		if FLING.save and not airborneByChoice and (mat == nil or mat == Enum.Material.Air or inHazard) then
+			-- airborne (also after physics breaks) or standing in lava/flood: come back
+			-- onto real, non-lethal ground instead of the spot we were in
+			local spot = nil
+			if SAFE.lastSafe then spot = FLING.safeFloor(SAFE.lastSafe) end
+			spot = spot or FLING.safeFloor(pos) or FLING.spawnSpot()
+			if spot then
+				pos = spot
+				lift = 3
+			end
+		end
+		FLING.homeCF = CFrame.new(pos + Vector3.new(0, lift, 0)) * spin
+	end
+
+	-- never leave duplicate wands behind (old body, backpack resets, re-executes)
+	function FLING.cleanupCopies()
+		local holders = {}
+		local bp = player:FindFirstChildOfClass("Backpack")
+		if bp then holders[#holders + 1] = bp end
+		if player.Character then holders[#holders + 1] = player.Character end
+		for _, holder in ipairs(holders) do
+			for _, obj in ipairs(holder:GetChildren()) do
+				if obj:IsA("Tool") and obj.Name == "Fling Wand" and obj ~= FLING.tool then
+					pcall(function() obj:Destroy() end)
+				end
+			end
+		end
+	end
+
+	-- are we somewhere we must not stay? (void / under the map)
+	function FLING.inVoid(r)
+		if not r then return true end
+		local ok, limit = pcall(function() return workspace.FallenPartsDestroyHeight end)
+		if ok and limit and r.Position.Y < limit + 80 then return true end
+		return FLING.safeFloor(r.Position) == nil
+	end
+
+	function FLING.finish()
+		if not FLING.active and not FLING.busy then return end
+		FLING.busy = false
+		FLING.active = false
+		local body = FLING.bodyChar
+		FLING.bodyChar = nil
+		local r = body and (body:FindFirstChild("HumanoidRootPart") or body:FindFirstChild("Torso")) or nil
+		local hum = body and body:FindFirstChildOfClass("Humanoid") or nil
+		if hum then
+			-- stand back up after StrafingNoPhysics, then let the humanoid drive again
+			pcall(function() hum:SetStateEnabled(Enum.HumanoidStateType.FallingDown, true) end)
+			pcall(function() hum:ChangeState(Enum.HumanoidStateType.GettingUp) end)
+			pcall(function() hum.PlatformStand = false end)
+		end
+		local homeTarget = FLING.homeCF
+		if not homeTarget and FLING.selfOrig then homeTarget = FLING.selfOrig.cf end
+		if r then
+			-- FLING.stay: we keep the spot we landed on; only a void fall is rescued
+			local keep = FLING.stay and not FLING.inVoid(r)
+			if not keep and homeTarget then pcall(function() r.CFrame = homeTarget end) end
+			pcall(function() r.AssemblyLinearVelocity = Vector3.zero end)
+			pcall(function() r.AssemblyAngularVelocity = Vector3.zero end)
+			-- do not let anti-void drag us somewhere stale right after the snap back
+			SAFE.lastPos = r.Position
+			SAFE.saved = os.clock()
+		end
+
+		if hum then pcall(function() hum:ChangeState(Enum.HumanoidStateType.Landed) end) end
+		for _, entry in ipairs(FLING.selfParts or {}) do
+			local p = entry.part
+			if p and p.Parent then
+				if entry.collide ~= nil then pcall(function() p.CanCollide = entry.collide end) end
+				if entry.touch ~= nil then pcall(function() p.CanTouch = entry.touch end) end
+			end
+		end
+		for part, rec in pairs(FLING.undo) do
+			if typeof(part) == "Instance" and part.Parent then
+				pcall(function() part.AssemblyLinearVelocity = rec.vel or Vector3.zero end)
+				pcall(function() part.AssemblyAngularVelocity = rec.av or Vector3.zero end)
+				if rec.collide ~= nil then pcall(function() part.CanCollide = rec.collide end) end
+				if rec.touch ~= nil then pcall(function() part.CanTouch = rec.touch end) end
+				if rec.massless ~= nil then pcall(function() part.Massless = rec.massless end) end
+			end
+		end
+		FLING.undo = {}
+		FLING.selfParts = nil
+		FLING.selfOrig = nil
+		FLING.kickFrom = nil
+		FLING.homeCF = nil
+		FLING.startHealth = nil
+		FLING.active = false
+		FLING.grab(false)
+	end
+
+	-- we died while the wand was doing its thing: clean up, do not touch the new body
+	function FLING.onDeath()
+		FLING.cancelKick()
+		FLING.busy = false
+		FLING.active = false
+		FLING.bodyChar = nil
+		FLING.selfParts = nil
+		FLING.selfOrig = nil
+		FLING.homeCF = nil
+		FLING.startHealth = nil
+		FLING.undo = {}
+		FLING.tool = nil -- the equipped copy died with the body; rebuilt on respawn
+		FLING.grab(false)
+	end
+
+	function FLING.hit(plr)
+		local usable, why = FLING.validTarget(plr)
+		if not usable then
+			showToast("🌪 " .. tostring(why), 2)
+			return
+		end
+		if FLING.busy then return end
+
+		local char = plr.Character
+		local hrp = char:FindFirstChild("HumanoidRootPart") or char:FindFirstChild("Torso")
+		local r = root()
+		if not r or not hrp then return end
+
+		-- remember the safe spot and the health we started with, so we snap back
+		-- the moment contact ends (or the moment we take any damage)
+		FLING.bodyChar = r.Parent
+		FLING.kickFrom = nil
+		-- never let a lookup error here stop the actual fling
+		pcall(function() FLING.saveHome() end)
+		local myHum = humanoid()
+		FLING.startHealth = myHum and myHum.Health or nil
+
+		FLING.busy = true
+		FLING.active = true -- pauses anti-fling / anti-void so the launch is not clamped away
+		FLING.undo = {}
+		FLING.selfOrig = nil
+		FLING.selfParts = {}
+		for _, p in ipairs(r.Parent:GetDescendants()) do
+			if p:IsA("BasePart") then
+				FLING.selfParts[#FLING.selfParts + 1] = {
+					part = p,
+					collide = p.CanCollide,
+					touch = p.CanTouch,
+				}
+			end
+		end
+
+		local aim = hrp.Position - r.Position
+		if aim.Magnitude < 1 then
+			local cam = workspace.CurrentCamera
+			aim = cam and cam.CFrame.LookVector or Vector3.new(1, 0, 0)
+		end
+		FLING.dir = aim.Unit
+
+		FLING.grab(true)
+		-- some games/executors do allow it; never relied on, never faked
+		for _, p in ipairs(char:GetDescendants()) do
+			if p:IsA("BasePart") then
+				pcall(function() p:SetNetworkOwner(player) end)
+			end
+		end
+
+		local pool = FLING.collect(hrp.Position, FLING.radius)
+		local hum = humanoid()
+		if hum then
+			pcall(function() hum.PlatformStand = true end)
+			-- free body while we fly: nothing of the humanoid fights our velocity
+			pcall(function() hum:ChangeState(Enum.HumanoidStateType.Physics) end)
+		end
+		showToast("🌪 flinging " .. tostring(plr.DisplayName) .. "…", 2)
+
+		local started = os.clock()
+		local frame = 0
+		local impacts = 0
+		local conn
+		conn = RunService.Heartbeat:Connect(function()
+			local body = FLING.bodyChar
+			local liveHum = body and body:FindFirstChildOfClass("Humanoid")
+			local dead = liveHum ~= nil and liveHum.Health <= 0
+			local respawned = player.Character ~= body
+			frame = frame + 1
+			if not FLING.active or dead or respawned
+				or frame > FLING.maxFrames or os.clock() - started > FLING.hold then
+				conn:Disconnect()
+				FLING.finish()
+				return
+			end
+			local live = char.Parent
+				and (char:FindFirstChild("HumanoidRootPart") or char:FindFirstChild("Torso"))
+			if live then
+				local contact = FLING.launchStep(live)
+				if contact then
+					FLING.storm(pool, live.Position)
+					FLING.direct(char, live)
+					impacts = impacts + 1
+					if impacts >= FLING.impactFrames then
+						conn:Disconnect()
+						FLING.finish()
+					end
+				end
+			end
+		end)
+	end
+
+	-- CLICK = TOGGLE FLING, the Infinite Yield way.
+	-- IY's own /fling is exactly this (EdgeIY/infiniteyield, master source):
+	--   * every BasePart: CustomPhysicalProperties = PhysicalProperties.new(100, 0.3, 0.5)
+	--   * every part: Massless = true, Velocity = 0, CanCollide = false (their noclip)
+	--   * BodyAngularVelocity on the root: AngularVelocity (0,99999,0),
+	--     MaxTorque (0,inf,0), P = inf
+	--   * repeat: 99999 rad/s for 0.2 s, 0 for 0.1 s, until you turn it off
+	-- /unfling restores density 0.7, Massless = false, Velocity = 0 and destroys
+	-- the BodyAngularVelocity.
+	-- Why this cannot kill you where the old wand did: it is pure rotation, there
+	-- is no linear speed on your body at all, and no player is ever targeted -
+	-- anyone whose body touches your spinning mass is the one that gets launched.
+	-- Click once = fling ON, click again = fling OFF. Nothing else to click.
+	FLING.flying = false
+	FLING.orig = {}
+	FLING.bav = nil
+	FLING.pulse = nil
+	FLING.anim = "rbxassetid://133566007754001"
+	FLING.density = 100
+	FLING.spinVel = 99999
+	FLING.spinOn = 0.2
+	FLING.spinOff = 0.1
+	FLING.restoreDensity = 0.7
+	-- IY keeps your feet solid so arming a fling never drops you through the map
+	FLING.keepSolid = {
+		HumanoidRootPart = true, Torso = true, UpperTorso = true, LowerTorso = true,
+		LeftFoot = true, RightFoot = true, ["Left Foot"] = true, ["Right Foot"] = true,
+		LeftLowerLeg = true, RightLowerLeg = true, ["Left Leg"] = true, ["Right Leg"] = true,
+	}
+
+	function FLING.parts()
+		local char = player.Character
+		if not char or not char.Parent then return nil end
+		local hum = char:FindFirstChildOfClass("Humanoid")
+		local rp = char:FindFirstChild("HumanoidRootPart") or char:FindFirstChild("Torso")
+		return char, hum, rp
+	end
+
+	function FLING.remember(part)
+		if FLING.orig[part] == nil then
+			FLING.orig[part] = {
+				cpp = part.CustomPhysicalProperties,
+				collide = part.CanCollide,
+				massless = part.Massless,
+			}
+		end
+	end
+
+	function FLING.dress(part)
+		FLING.remember(part)
+		WANDLOG.try("density " .. part.Name, function()
+			part.CustomPhysicalProperties = PhysicalProperties.new(FLING.density, 0.3, 0.5)
+		end)
+		WANDLOG.try("massless " .. part.Name, function() part.Massless = true end)
+		WANDLOG.try("stop " .. part.Name, function()
+			part.AssemblyLinearVelocity = Vector3.zero
+		end)
+		if not FLING.keepSolid[part.Name] then
+			WANDLOG.try("noclip " .. part.Name, function() part.CanCollide = false end)
+		end
+	end
+
+	-- our own anti-fling turns other players' collisions off locally, and a ghost
+	-- body cannot be kicked; put them solid again while a fling is armed
+	function FLING.solidify()
+		local fixed = 0
+		for _, plr in ipairs(Players:GetPlayers()) do
+			if plr ~= player and plr.Character then
+				for _, part in ipairs(plr.Character:GetDescendants()) do
+					if part:IsA("BasePart") then
+						WANDLOG.try("solidify " .. part.Name, function() part.CanCollide = true end)
+						fixed = fixed + 1
+					end
+				end
+			end
+		end
+		return fixed
+	end
+
+	function FLING.spinBody(child)
+		local bav = Instance.new("BodyAngularVelocity")
+		bav.Name = "TornadoFlingSpin"
+		WANDLOG.try("spin setup", function()
+			bav.MaxTorque = Vector3.new(0, math.huge, 0)
+			bav.AngularVelocity = Vector3.new(0, FLING.spinVel, 0)
+			bav.P = math.huge
+			bav.Parent = child
+		end)
+		if not bav.Parent then
+			WANDLOG.err("BodyAngularVelocity would not parent to", child.Name,
+				"- this executor/game blocks Velocity instances, the fling cannot spin")
+			return nil
+		end
+		return bav
+	end
+
+	function FLING.start()
+		if FLING.flying then return end
+		local char, hum, rp = FLING.parts()
+		if not char or not rp or not hum or hum.Health <= 0 then
+			WANDLOG.warn("fling ON ignored: no live character (char:", tostring(char ~= nil),
+				"root:", tostring(rp ~= nil), "humanoid:", tostring(hum ~= nil), ")")
+			showToast("🌪 spawn first", 2)
+			return
+		end
+		FLING.flying = true
+		-- SAFE must not clamp our spin or ghost other bodies while we fling
+		FLING.active = true
+		WANDLOG.info("bodies made solid:", FLING.solidify())
+		FLING.orig = {}
+		local parts = 0
+		for _, part in ipairs(char:GetDescendants()) do
+			if part:IsA("BasePart") then
+				parts = parts + 1
+				FLING.dress(part)
+			end
+		end
+		FLING.bav = FLING.spinBody(rp)
+		if not FLING.bav then
+			FLING.stop("no spin part")
+			return
+		end
+		-- the dropkick look, once, when you arm it; the spin does the flinging
+		WANDLOG.try("dropkick animation", function()
+			local animator = hum:FindFirstChildOfClass("Animator")
+			if not animator then return end
+			local anim = Instance.new("Animation")
+			anim.AnimationId = FLING.anim
+			local track = animator:LoadAnimation(anim)
+			track.Priority = Enum.AnimationPriority.Action
+			track:Play(0.1)
+		end)
+		WANDLOG.info("fling ON | density", FLING.density, "| spin", FLING.spinVel,
+			"rad/s | parts dressed", parts)
+		FLING.pulse = task.spawn(function()
+			while FLING.flying do
+				local _, _, rootPart = FLING.parts()
+				if not FLING.bav or not FLING.bav.Parent then
+					FLING.bav = rootPart and FLING.spinBody(rootPart) or nil
+					if not FLING.bav then
+						WANDLOG.err("fling lost its spin part - turning itself off")
+						FLING.stop("lost spin")
+						break
+					end
+				end
+				WANDLOG.try("spin on", function()
+					FLING.bav.AngularVelocity = Vector3.new(0, FLING.spinVel, 0)
+				end)
+				task.wait(FLING.spinOn)
+				if not FLING.flying then break end
+				if FLING.bav and FLING.bav.Parent then
+					WANDLOG.try("spin off", function()
+						FLING.bav.AngularVelocity = Vector3.zero
+					end)
+				end
+				task.wait(FLING.spinOff)
+			end
+		end)
+		showToast("🦵 fling ON — walk into them (click the wand again to stop)", 3)
+	end
+
+	function FLING.stop(reason)
+		local had = FLING.flying or FLING.bav ~= nil or next(FLING.orig) ~= nil
+		FLING.flying = false
+		FLING.active = false
+		if FLING.bav then
+			WANDLOG.try("destroy spin", function() FLING.bav:Destroy() end)
+			FLING.bav = nil
+		end
+		FLING.pulse = nil
+		for part, rec in pairs(FLING.orig) do
+			if typeof(part) == "Instance" and part.Parent then
+				WANDLOG.try("restore " .. part.Name, function()
+					if rec.cpp then
+						part.CustomPhysicalProperties = rec.cpp
+					else
+						part.CustomPhysicalProperties = PhysicalProperties.new(FLING.restoreDensity, 0.3, 0.5)
+					end
+					part.Massless = rec.massless == true
+					part.CanCollide = rec.collide
+					part.AssemblyLinearVelocity = Vector3.zero
+					part.AssemblyAngularVelocity = Vector3.zero
+				end)
+			end
+		end
+		FLING.orig = {}
+		-- sweep anything a crashed run left behind
+		local char = player.Character
+		if char then
+			for _, child in ipairs(char:GetDescendants()) do
+				if child:IsA("BodyAngularVelocity") and child.Name == "TornadoFlingSpin" then
+					WANDLOG.try("leftover spin", function() child:Destroy() end)
+				end
+			end
+		end
+		if had then
+			WANDLOG.info("fling OFF", reason and ("(" .. tostring(reason) .. ")") or "")
+			showToast("🦵 fling OFF", 2)
+		end
+	end
+
+	-- the old names still exist so nothing else in the script breaks
+	function FLING.cancelKick() FLING.stop("cancelled") end
+	FLING.finishFling = FLING.stop
+
+	function FLING.click()
+		if not FLING.on then
+			WANDLOG.warn("wand click ignored: the wand is off")
+			return
+		end
+		if FLING.flying then
+			FLING.stop("clicked again")
+		else
+			FLING.start()
+		end
+	end
+	FLING.toggle = FLING.click
+
+	-- wire a wand up so clicking with it equipped flings; safe to call twice
+	function FLING.bind(tool)
+		if not tool then return end
+		local bound = nil
+		pcall(function() bound = tool:GetAttribute("TornadoWandBound") end)
+		if bound then return end
+		pcall(function() tool:SetAttribute("TornadoWandBound", true) end)
+		local ok, err = pcall(function()
+			tool.Activated:Connect(function() FLING.click() end)
+		end)
+		if ok then
+			WANDLOG.info("wand click connected on", tostring(tool))
+		else
+			WANDLOG.err("could not connect the wand click ->", tostring(err))
+		end
+	end
+
+	-- the wand we can see in the inventory right now (backpack or equipped)
+	function FLING.inInventory()
+		local bp = player:FindFirstChildOfClass("Backpack")
+		if bp then
+			for _, obj in ipairs(bp:GetChildren()) do
+				if obj:IsA("Tool") and obj.Name == "Fling Wand" then return obj end
+			end
+		end
+		local ch = player.Character
+		if ch then
+			for _, obj in ipairs(ch:GetChildren()) do
+				if obj:IsA("Tool") and obj.Name == "Fling Wand" then return obj end
+			end
+		end
+		return nil
+	end
+
+	function FLING.build()
+		if not FLING.on then return end
+		if FLING.tool and FLING.tool.Parent then return end
+		local existing = FLING.inInventory()
+		if existing then
+			FLING.tool = existing
+			FLING.bind(existing)
+			return
+		end
+		-- the game may clear/rebuild the backpack a moment after a respawn
+		local backpack = player:FindFirstChildOfClass("Backpack")
+		for _ = 1, 20 do
+			if backpack then break end
+			task.wait(0.1)
+			backpack = player:FindFirstChildOfClass("Backpack")
+		end
+		if not backpack and player.Character then
+			-- games with their own inventory never keep a Backpack: make one so the
+			-- wand still has a home instead of silently never coming back. Only once
+			-- we actually spawned, so we never race Roblox's real Backpack.
+			pcall(function()
+				backpack = Instance.new("Backpack")
+				backpack.Parent = player
+			end)
+		end
+		if not backpack then return end
+		FLING.cleanupCopies()
+		local tool = Instance.new("Tool")
+		tool.Name = "Fling Wand"
+		tool.ToolTip = "Click: fling on. Click again: fling off."
+		tool.CanBeDropped = false
+		local handle = Instance.new("Part")
+		handle.Name = "Handle"
+		handle.CanCollide = false
+		handle.CanTouch = false
+		handle.Massless = true
+		handle.TopSurface = Enum.SurfaceType.Smooth
+		handle.BottomSurface = Enum.SurfaceType.Smooth
+		handle.Parent = tool
+		dressWand(tool, handle, WAND_LOOKS.fling)
+		local light = Instance.new("PointLight")
+		light.Color = COL.PURPLE
+		light.Brightness = 3
+		light.Range = 12
+		light.Parent = handle
+		local swirl = Instance.new("ParticleEmitter")
+		swirl.Color = ColorSequence.new(Color3.fromRGB(160, 80, 255), Color3.fromRGB(90, 150, 255))
+		swirl.Size = NumberSequence.new({ NumberSequenceKeypoint.new(0, 0.5), NumberSequenceKeypoint.new(1, 0) })
+		swirl.Transparency = NumberSequence.new(0.15)
+		swirl.Lifetime = NumberRange.new(0.4, 0.8)
+		swirl.Rate = 45
+		swirl.Speed = NumberRange.new(1, 3)
+		swirl.SpreadAngle = Vector2.new(10, 10)
+		swirl.Rotation = NumberRange.new(0, 360)
+		swirl.RotSpeed = NumberRange.new(-900, 900)
+		swirl.LightEmission = 1
+		swirl.Parent = handle
+		FLING.tool = tool
+		FLING.bind(tool)
+		tool.Parent = backpack
+		-- if the game wipes it right after spawn, put it straight back
+		task.delay(1.5, function()
+			if FLING.on and not tool.Parent then
+				FLING.tool = nil
+				FLING.build()
+			end
+		end)
+	end
+
+	function FLING.set(on)
+		if FLING.on == on then return end
+		FLING.on = on
+		pcall(function() getgenv().TORNADO_WAND_ON = on end)
+		if on then
+			WANDLOG.info("wand ON - building the tool")
+			FLING.build()
+			showToast("🌪 Fling Wand added — equip it, click once for fling on, click again for off", 4)
+		else
+			pcall(FLING.cancelKick)
+			FLING.finish()
+			if FLING.tool then
+				pcall(function() FLING.tool:Destroy() end)
+			end
+			FLING.tool = nil
+			FLING.cleanupCopies()
+			showToast("🌪 Fling Wand removed", 2)
+		end
+		refreshTornadoBtns()
+	end
+
+	local _refreshWpButtons = refreshTornadoBtns
+	refreshTornadoBtns = function()
+		_refreshWpButtons()
+		flingBtn.Text = FLING.on and "Fling Wand: ON" or "Fling Wand: OFF"
+		flingBtn.BackgroundColor3 = FLING.on and COL.ON or COL.OFF
+	end
+	refreshTornadoBtns()
+
+	flingBtn.MouseButton1Click:Connect(function() FLING.set(not FLING.on) end)
+
+	-- if the wand was on before this script (re)started, turn it back on and hand
+	-- the tool back, so dying/re-executing never leaves you without it
+	local savedOn = false
+	pcall(function() savedOn = getgenv().TORNADO_WAND_ON == true end)
+	if savedOn then
+		task.spawn(function() FLING.set(true) end)
+	end
+
+	-- fallback for games that strip Tools out of the backpack: press the key instead
+	FLING.key = Enum.KeyCode.F
+	pcall(function()
+		local name = getgenv().TORNADO_WAND_KEY
+		if type(name) == "string" and Enum.KeyCode[name] then
+			FLING.key = Enum.KeyCode[name]
+		end
+	end)
+	UIS.InputBegan:Connect(function(input, processed)
+		if processed or not FLING.on then return end
+		if FLING.key and input.KeyCode == FLING.key then
+			FLING.click()
+		end
+	end)
+
+	-- death handling + giving the wand back to the inventory on every respawn
+	local function watchBody(body)
+		if not body then return end
+		local hum = body:FindFirstChildOfClass("Humanoid") or body:WaitForChild("Humanoid", 10)
+		if hum then
+			hum.Died:Connect(function() FLING.onDeath() end)
+		end
+		-- keep putting it back for 30 s after every spawn: deaths, backpack clears,
+		-- games that rebuild the inventory a second after you respawn
+		task.spawn(function()
+			if not FLING.on then return end
+			local deadline = os.clock() + 30
+			while os.clock() < deadline and FLING.on do
+				task.wait(0.5)
+				if not FLING.on then return end
+				pcall(function()
+					if not FLING.inInventory() then
+						FLING.tool = nil
+						FLING.build()
+					end
+				end)
+			end
+		end)
+	end
+	if player.Character then watchBody(player.Character) end
+	player.CharacterAdded:Connect(watchBody)
+
+	-- while the wand is on, if the game ever takes the tool away (death, inventory
+	-- reset, tool strip) put a fresh one back in the backpack
+	task.spawn(function()
+		while true do
+			task.wait(1)
+			if FLING.on then
+				-- one bad frame must never kill the loop, or the wand is gone for good
+				pcall(function()
+					local found = FLING.inInventory()
+					if found then
+						FLING.tool = found
+						FLING.bind(found)
+					elseif not FLING.tool or not FLING.tool.Parent then
+						FLING.tool = nil
+						FLING.build()
+					end
+				end)
+			end
+		end
+	end)
+end
 
 
 local uiHint = Instance.new("TextLabel")
@@ -2744,7 +3942,7 @@ uiHint.Size = UDim2.new(1, -28, 0, 18)
 uiHint.Position = UDim2.fromOffset(14, 6)
 uiHint.Font = Enum.Font.Gotham
 uiHint.TextSize = 11
-uiHint.TextColor3 = MUTED
+uiHint.TextColor3 = COL.MUTED
 uiHint.TextXAlignment = Enum.TextXAlignment.Left
 uiHint.Text = "Show / hide side buttons \u{00B7} saved in " .. SETTINGS.file
 uiHint.Parent = uiPage
@@ -2753,11 +3951,11 @@ local function makeUiToggle(text, y)
 	local b = Instance.new("TextButton")
 	b.Size = UDim2.new(1, -28, 0, 34)
 	b.Position = UDim2.fromOffset(14, y)
-	b.BackgroundColor3 = ON
+	b.BackgroundColor3 = COL.ON
 	b.Text = text
 	b.Font = Enum.Font.GothamBold
 	b.TextSize = 13
-	b.TextColor3 = TEXT
+	b.TextColor3 = COL.TEXT
 	b.Parent = uiPage
 	Instance.new("UICorner", b).CornerRadius = UDim.new(0, 8)
 	return b
@@ -2765,20 +3963,26 @@ end
 
 local flyToggleBtn = makeUiToggle("Fly Button: ON", 30)
 local emotesToggleBtn = makeUiToggle("Emotes Button: ON", 70)
+crashToggleBtn = makeUiToggle("Crash Button: ON", 150)
 local playersToggleBtn = makeUiToggle("Players Button: ON", 110)
 
 local function refreshUiToggles()
 	flyToggleBtn.Text = showFlyBtn and "Fly Button: ON" or "Fly Button: OFF"
-	flyToggleBtn.BackgroundColor3 = showFlyBtn and ON or OFF
+	flyToggleBtn.BackgroundColor3 = showFlyBtn and COL.ON or COL.OFF
 	flyBtn.Visible = showFlyBtn
 
 	emotesToggleBtn.Text = showEmotesBtn and "Emotes Button: ON" or "Emotes Button: OFF"
-	emotesToggleBtn.BackgroundColor3 = showEmotesBtn and ON or OFF
+	emotesToggleBtn.BackgroundColor3 = showEmotesBtn and COL.ON or COL.OFF
 	emotesBtn.Visible = showEmotesBtn
 
 	playersToggleBtn.Text = showPlayersBtn and "Players Button: ON" or "Players Button: OFF"
-	playersToggleBtn.BackgroundColor3 = showPlayersBtn and ON or OFF
+	playersToggleBtn.BackgroundColor3 = showPlayersBtn and COL.ON or COL.OFF
 	playersBtn.Visible = showPlayersBtn
+
+	local crashOn = SETTINGS.flag("showCrashBtn", true)
+	crashToggleBtn.Text = crashOn and "Crash Button: ON" or "Crash Button: OFF"
+	crashToggleBtn.BackgroundColor3 = crashOn and COL.ON or COL.OFF
+	crashBtn.Visible = crashOn
 end
 
 flyToggleBtn.MouseButton1Click:Connect(function()
@@ -2793,8 +3997,13 @@ emotesToggleBtn.MouseButton1Click:Connect(function()
 	if not showEmotesBtn then
 		emotesOpen = false
 		emotePanel.Visible = false
-		emotesBtn.BackgroundColor3 = PURPLE
+		emotesBtn.BackgroundColor3 = COL.PURPLE
 	end
+	refreshUiToggles()
+end)
+
+crashToggleBtn.MouseButton1Click:Connect(function()
+	SETTINGS.set("showCrashBtn", not SETTINGS.flag("showCrashBtn", true))
 	refreshUiToggles()
 end)
 
@@ -2804,39 +4013,11 @@ playersToggleBtn.MouseButton1Click:Connect(function()
 	if not showPlayersBtn then
 		playersOpen = false
 		plrPanel.Visible = false
-		playersBtn.BackgroundColor3 = PURPLE
+		playersBtn.BackgroundColor3 = COL.PURPLE
 	end
 	refreshUiToggles()
 end)
 
-do
-	local animsToggleBtn = makeUiToggle("Anims Button: ON", 150)
-	local function refreshAnimsToggle()
-		local on = SETTINGS.flag("showAnimsBtn", true)
-		animsToggleBtn.Text = on and "Anims Button: ON" or "Anims Button: OFF"
-		animsToggleBtn.BackgroundColor3 = on and ON or OFF
-		local ab = getgenv().SoloAnimsBtn
-		if ab then ab.Visible = on end
-	end
-	local _oldRefresh = refreshUiToggles
-	refreshUiToggles = function()
-		_oldRefresh()
-		refreshAnimsToggle()
-	end
-	animsToggleBtn.MouseButton1Click:Connect(function()
-		local on = not SETTINGS.flag("showAnimsBtn", true)
-		SETTINGS.set("showAnimsBtn", on)
-		if not on then
-			pcall(function()
-				if getgenv().SoloAnimsClose then getgenv().SoloAnimsClose() end
-			end)
-			local ab = getgenv().SoloAnimsBtn
-			if ab then ab.BackgroundColor3 = PURPLE end
-		end
-		refreshUiToggles()
-	end)
-	refreshAnimsToggle()
-end
 
 
 
@@ -4438,781 +5619,27 @@ end
 
 
 
-do
-local function buildAnimsPanel()
-	local ANIMATIONS = {}
-	local ANIM_SRC = {
-		path = (type(getgenv().ANIMATIONS_FILE) == "string" and getgenv().ANIMATIONS_FILE ~= "")
-			and getgenv().ANIMATIONS_FILE or "animations.json",
-		loaded = 0,
-		error = nil,
-		categories = {"walk", "run", "jump", "idle", "fall", "climb", "swim"},
-		map = {
-			walk = "walk.WalkAnim",
-			run = "run.RunAnim",
-			jump = "jump.JumpAnim",
-			idle = "idle.Animation1",
-			fall = "fall.FallAnim",
-			climb = "climb.ClimbAnim",
-			swim = "swim.Swim",
-		},
-		kindMap = {
-			walk = "walk", run = "run", jump = "jump", idle = "idle",
-			fall = "fall", climb = "climb", swim = "swim",
-			Walk = "walk", Run = "run", Jump = "jump", Idle = "idle",
-			Fall = "fall", Climb = "climb", Swim = "swim",
-		},
-	}
-
-	local function animRead()
-		if type(readfile) ~= "function" then ANIM_SRC.error = "no readfile"; return nil end
-		local names = {
-			ANIM_SRC.path,
-			"animations.json",
-			"animations.txt",
-		}
-		local paths = {}
-		for _, name in ipairs(names) do
-			if type(name) == "string" and name ~= "" then
-				paths[#paths + 1] = name
-			end
-		end
-		pcall(function()
-			local ws = (type(getworkspace) == "function") and getworkspace() or nil
-			if type(ws) == "string" and ws ~= "" then
-				for _, name in ipairs(names) do
-					if type(name) == "string" and name ~= "" then
-						table.insert(paths, 1, ws .. "\\" .. name)
-						table.insert(paths, 1, ws .. "/" .. name)
-					end
-				end
-			end
-		end)
-		for _, path in ipairs(paths) do
-			local exists = true
-			if type(isfile) == "function" then
-				local ok, found = pcall(isfile, path)
-				exists = ok and found == true
-			end
-			if exists then
-				local ok, data = pcall(readfile, path)
-				if ok and type(data) == "string" and data ~= "" then
-					ANIM_SRC.path = path
-					return data
-				end
-			end
-		end
-		ANIM_SRC.error = "animations.json / animations.txt not found"
-		return nil
-	end
-
-	local function animParse(data)
-		local ok, decoded = pcall(function()
-			return game:GetService("HttpService"):JSONDecode(data)
-		end)
-		if not ok or type(decoded) ~= "table" then return false, "invalid JSON" end
-		for _, cat in ipairs(ANIM_SRC.categories) do ANIMATIONS[cat] = {} end
-		local seen = {}
-		for _, cat in ipairs(ANIM_SRC.categories) do seen[cat] = {} end
-
-		local function add(cat, name, id, packName)
-			local numId = tonumber(id)
-			if not numId then return end
-			numId = math.floor(numId)
-			if numId <= 0 then return end
-			cat = ANIM_SRC.kindMap[cat] or (type(cat) == "string" and string.lower(cat)) or cat
-			if not ANIMATIONS[cat] then return end
-			if seen[cat][numId] then return end
-			seen[cat][numId] = true
-			if type(name) ~= "string" or name == "" then
-				name = tostring(numId)
-			end
-			name = name:gsub("^%s+", ""):gsub("%s+$", "")
-			if type(packName) == "string" and packName ~= "" and not string.find(name, packName, 1, true) then
-				name = packName
-			end
-			ANIMATIONS[cat][#ANIMATIONS[cat] + 1] = { name = name, id = numId }
-			ANIM_SRC.loaded = ANIM_SRC.loaded + 1
-		end
-
-		-- New format: { animations = [ { id, name, kind, packName }, ... ] }
-		if type(decoded.animations) == "table" then
-			for _, e in ipairs(decoded.animations) do
-				if type(e) == "table" then
-					local kind = e.kind or e.Kind or e.category or e.Category
-					local name = e.packName or e.name or e.Name
-					local id = e.id or e.Id
-					add(kind, name, id, e.packName)
-				end
-			end
-		else
-			-- Old format: { walk = [ {name,id} ], ... } or { walk = { Name = id } }
-			for cat, entries in pairs(decoded) do
-				local c = string.lower(tostring(cat))
-				if type(entries) == "table" and ANIMATIONS[c] then
-					if entries[1] ~= nil or #entries > 0 then
-						for _, e in ipairs(entries) do
-							if type(e) == "table" then
-								add(c, e.name or e.Name or e.packName, e.id or e.Id, e.packName)
-							elseif type(e) == "number" then
-								add(c, tostring(e), e)
-							end
-						end
-					else
-						for k, v in pairs(entries) do
-							if type(k) == "string" and tonumber(v) then
-								add(c, k, v)
-							elseif type(v) == "table" then
-								add(c, v.name or v.Name or k, v.id or v.Id)
-							end
-						end
-					end
-				end
-			end
-		end
-
-		for _, cat in ipairs(ANIM_SRC.categories) do
-			table.sort(ANIMATIONS[cat], function(a, b)
-				return string.lower(a.name) < string.lower(b.name)
-			end)
-		end
-		return true
-	end
-
-	local function animLoad()
-		for _, cat in ipairs(ANIM_SRC.categories) do ANIMATIONS[cat] = {} end
-		ANIM_SRC.loaded = 0
-		ANIM_SRC.error = nil
-		local data = animRead()
-		if not data then return false end
-		local parsed, perr = animParse(data)
-		if not parsed then ANIM_SRC.error = tostring(perr); return false end
-		return true
-	end
-	animLoad()
-
-	pcall(function()
-		game:GetService("StarterPlayer").AllowCustomAnimations = true
-	end)
-	pcall(function()
-		workspace:SetAttribute("RbxLegacyAnimationBlending", true)
-	end)
-
-	local ANIM_URL = "http://www.roblox.com/asset/?id="
-
-	local selectedAnims = {}
-	do
-		local saved = SETTINGS.get("animSelections", {})
-		if type(saved) == "table" then
-			for _, cat in ipairs(ANIM_SRC.categories) do
-				local v = saved[cat]
-				if type(v) == "number" and v > 0 then
-					selectedAnims[cat] = v
-				elseif type(v) == "string" and tonumber(v) then
-					selectedAnims[cat] = tonumber(v)
-				end
-			end
-		end
-	end
-
-	local function saveSelectedAnims()
-		local out = {}
-		for _, cat in ipairs(ANIM_SRC.categories) do
-			if selectedAnims[cat] then
-				out[cat] = selectedAnims[cat]
-			end
-		end
-		SETTINGS.set("animSelections", out)
-	end
-
-	local function getAnimate(char)
-		char = char or player.Character
-		if not char then return nil end
-		local animate = char:FindFirstChild("Animate")
-		if not animate then
-			animate = char:WaitForChild("Animate", 5)
-		end
-		return animate
-	end
-
-	local function setFolderAnim(folder, idStr)
-		if not folder then return false end
-		local ok = false
-		local anim = folder:FindFirstChildOfClass("Animation")
-		if anim then
-			pcall(function()
-				anim.AnimationId = idStr
-			end)
-			ok = true
-		end
-		for _, c in ipairs(folder:GetChildren()) do
-			if c:IsA("Animation") then
-				pcall(function()
-					c.AnimationId = idStr
-				end)
-				ok = true
-			end
-		end
-		return ok
-	end
-
-	-- Executor-style apply (Eazvy / Da-Hood / ScriptBlox pattern)
-	local function patchAnimateIds(animate)
-		if not animate then return false end
-		local any = false
-		for cat, id in pairs(selectedAnims) do
-			if type(id) == "number" and id > 0 then
-				local idStr = ANIM_URL .. tostring(id)
-				if cat == "idle" then
-					local idle = animate:FindFirstChild("idle")
-					if idle then
-						local a1 = idle:FindFirstChild("Animation1")
-						local a2 = idle:FindFirstChild("Animation2")
-						if a1 and a1:IsA("Animation") then
-							pcall(function() a1.AnimationId = idStr end)
-							any = true
-						end
-						if a2 and a2:IsA("Animation") then
-							pcall(function() a2.AnimationId = idStr end)
-							any = true
-						end
-						if setFolderAnim(idle, idStr) then any = true end
-					end
-					local pose = animate:FindFirstChild("pose")
-					if pose then
-						setFolderAnim(pose, idStr)
-					end
-				elseif cat == "walk" then
-					if setFolderAnim(animate:FindFirstChild("walk"), idStr) then any = true end
-				elseif cat == "run" then
-					if setFolderAnim(animate:FindFirstChild("run"), idStr) then any = true end
-				elseif cat == "jump" then
-					if setFolderAnim(animate:FindFirstChild("jump"), idStr) then any = true end
-				elseif cat == "fall" then
-					if setFolderAnim(animate:FindFirstChild("fall"), idStr) then any = true end
-				elseif cat == "climb" then
-					if setFolderAnim(animate:FindFirstChild("climb"), idStr) then any = true end
-				elseif cat == "swim" then
-					if setFolderAnim(animate:FindFirstChild("swim"), idStr) then any = true end
-					if setFolderAnim(animate:FindFirstChild("swimidle"), idStr) then any = true end
-				end
-			end
-		end
-		return any
-	end
-
-	local function refreshAnims(char)
-		char = char or player.Character
-		if not char then return end
-		local hum = char:FindFirstChildOfClass("Humanoid")
-		local animate = char:FindFirstChild("Animate")
-		if not animate or not hum then return end
-		pcall(function()
-			animate.Disabled = true
-		end)
-		pcall(function()
-			for _, t in ipairs(hum:GetPlayingAnimationTracks()) do
-				t:Stop(0)
-			end
-			local animator = hum:FindFirstChildOfClass("Animator")
-			if animator then
-				for _, t in ipairs(animator:GetPlayingAnimationTracks()) do
-					t:Stop(0)
-				end
-			end
-		end)
-		task.wait()
-		pcall(function()
-			animate.Disabled = false
-		end)
-		-- force Animate to re-evaluate pose (Eazvy WalkSpeed trick)
-		pcall(function()
-			local s = hum.WalkSpeed
-			hum.WalkSpeed = 0
-			task.wait()
-			hum.WalkSpeed = s
-		end)
-	end
-
-	local function applyAllToCharacter(char)
-		char = char or player.Character
-		if not char then return false end
-		if next(selectedAnims) == nil then return false end
-		local animate = getAnimate(char)
-		if not animate then return false end
-		pcall(function()
-			game:GetService("StarterPlayer").AllowCustomAnimations = true
-		end)
-		pcall(function()
-			workspace:SetAttribute("RbxLegacyAnimationBlending", true)
-		end)
-		local ok = patchAnimateIds(animate)
-		refreshAnims(char)
-		-- re-patch after enable (some games rebuild)
-		task.defer(function()
-			if player.Character ~= char then return end
-			local a = char:FindFirstChild("Animate")
-			if a then
-				patchAnimateIds(a)
-			end
-		end)
-		return ok
-	end
-
-	local function applyCharacterAnim(category, assetId)
-		local idNum = tonumber(assetId)
-		if not idNum or idNum <= 0 then return false end
-		selectedAnims[category] = idNum
-		saveSelectedAnims()
-		local char = player.Character
-		if not char then return false end
-		local animate = getAnimate(char)
-		if not animate then return false end
-		local idStr = ANIM_URL .. tostring(idNum)
-		local folderName = category
-		if category == "swim" then
-			setFolderAnim(animate:FindFirstChild("swim"), idStr)
-			setFolderAnim(animate:FindFirstChild("swimidle"), idStr)
-		elseif category == "idle" then
-			local idle = animate:FindFirstChild("idle")
-			if idle then
-				local a1 = idle:FindFirstChild("Animation1")
-				local a2 = idle:FindFirstChild("Animation2")
-				if a1 and a1:IsA("Animation") then a1.AnimationId = idStr end
-				if a2 and a2:IsA("Animation") then a2.AnimationId = idStr end
-				setFolderAnim(idle, idStr)
-			end
-		else
-			setFolderAnim(animate:FindFirstChild(folderName), idStr)
-		end
-		refreshAnims(char)
-		return true
-	end
-
-	task.defer(function()
-		if next(selectedAnims) ~= nil and player.Character then
-			task.wait(0.5)
-			applyAllToCharacter(player.Character)
-		end
-	end)
-
-	player.CharacterAdded:Connect(function(char)
-		task.spawn(function()
-			char:WaitForChild("Animate", 10)
-			task.wait(0.4)
-			if player.Character ~= char then return end
-			if next(selectedAnims) ~= nil then
-				applyAllToCharacter(char)
-			end
-		end)
-	end)
-
-	local animsOpen = false
-	local animsPanel = Instance.new("Frame")
-	animsPanel.Size = UDim2.fromOffset(340, 280)
-	animsPanel.Position = UDim2.new(1, -360, 0.55, -160)
-	animsPanel.BackgroundColor3 = BG
-	animsPanel.Visible = false
-	animsPanel.Parent = gui
-	Instance.new("UICorner", animsPanel).CornerRadius = UDim.new(0, 12)
-	Instance.new("UIStroke", animsPanel).Color = PURPLE
-
-	local aHeader = Instance.new("Frame")
-	aHeader.Size = UDim2.new(1, 0, 0, 40)
-	aHeader.BackgroundColor3 = PANEL
-	aHeader.BorderSizePixel = 0
-	aHeader.Parent = animsPanel
-	Instance.new("UICorner", aHeader).CornerRadius = UDim.new(0, 12)
-	local aHeaderFix = Instance.new("Frame")
-	aHeaderFix.Size = UDim2.new(1, 0, 0, 12)
-	aHeaderFix.Position = UDim2.new(0, 0, 1, -12)
-	aHeaderFix.BackgroundColor3 = PANEL
-	aHeaderFix.BorderSizePixel = 0
-	aHeaderFix.Parent = aHeader
-
-	local aTitle = Instance.new("TextLabel")
-	aTitle.BackgroundTransparency = 1
-	aTitle.Size = UDim2.new(1, -60, 1, 0)
-	aTitle.Position = UDim2.fromOffset(14, 0)
-	aTitle.Font = Enum.Font.GothamBold
-	aTitle.TextSize = 15
-	aTitle.TextColor3 = PURPLE
-	aTitle.TextXAlignment = Enum.TextXAlignment.Left
-	aTitle.Text = "Animations"
-	aTitle.Parent = aHeader
-
-	local aClose = Instance.new("TextButton")
-	aClose.Size = UDim2.fromOffset(48, 28)
-	aClose.Position = UDim2.new(1, -56, 0.5, -14)
-	aClose.BackgroundColor3 = PURPLE_DIM
-	aClose.Text = "Close"
-	aClose.TextSize = 12
-	aClose.Font = Enum.Font.GothamBold
-	aClose.TextColor3 = TEXT
-	aClose.Parent = aHeader
-	Instance.new("UICorner", aClose).CornerRadius = UDim.new(0, 6)
-
-	local aClear = Instance.new("TextButton")
-	aClear.Size = UDim2.fromOffset(48, 28)
-	aClear.Position = UDim2.new(1, -110, 0.5, -14)
-	aClear.BackgroundColor3 = OFF
-	aClear.Text = "Clear"
-	aClear.TextSize = 12
-	aClear.Font = Enum.Font.GothamBold
-	aClear.TextColor3 = TEXT
-	aClear.Parent = aHeader
-	Instance.new("UICorner", aClear).CornerRadius = UDim.new(0, 6)
-	aClear.MouseButton1Click:Connect(function()
-		for k in pairs(selectedAnims) do
-			selectedAnims[k] = nil
-		end
-		saveSelectedAnims()
-		pcall(function() showToast("Cleared saved anims", 2) end)
-	end)
-
-	animsPanel.ClipsDescendants = true
-
-	local animCatPage = Instance.new("ScrollingFrame")
-	animCatPage.Size = UDim2.new(1, -16, 1, -52)
-	animCatPage.Position = UDim2.fromOffset(8, 44)
-	animCatPage.BackgroundTransparency = 1
-	animCatPage.BorderSizePixel = 0
-	animCatPage.ScrollBarThickness = 4
-	animCatPage.ScrollBarImageColor3 = PURPLE
-	animCatPage.CanvasSize = UDim2.new(0, 0, 0, 0)
-	animCatPage.AutomaticCanvasSize = Enum.AutomaticSize.Y
-	animCatPage.Parent = animsPanel
-
-	local animListPage = Instance.new("Frame")
-	animListPage.Size = UDim2.new(1, 0, 1, -40)
-	animListPage.Position = UDim2.fromOffset(0, 40)
-	animListPage.BackgroundTransparency = 1
-	animListPage.Visible = false
-	animListPage.ClipsDescendants = true
-	animListPage.Parent = animsPanel
-
-	local animBack = Instance.new("TextButton")
-	animBack.Size = UDim2.fromOffset(70, 28)
-	animBack.Position = UDim2.fromOffset(10, 8)
-	animBack.BackgroundColor3 = PURPLE_DIM
-	animBack.Text = "← Back"
-	animBack.TextSize = 12
-	animBack.Font = Enum.Font.GothamBold
-	animBack.TextColor3 = TEXT
-	animBack.Parent = animListPage
-	Instance.new("UICorner", animBack).CornerRadius = UDim.new(0, 6)
-
-	local animCatLbl = Instance.new("TextLabel")
-	animCatLbl.BackgroundTransparency = 1
-	animCatLbl.Size = UDim2.new(1, -90, 0, 28)
-	animCatLbl.Position = UDim2.fromOffset(88, 8)
-	animCatLbl.Font = Enum.Font.GothamMedium
-	animCatLbl.TextSize = 12
-	animCatLbl.TextColor3 = ON
-	animCatLbl.TextXAlignment = Enum.TextXAlignment.Left
-	animCatLbl.Text = ""
-	animCatLbl.Parent = animListPage
-
-	local ANIM_FAV_FILE = "solochat_anim_favorites.json"
-	local ANIM_FAV = {}
-	local animTab = "all"
-	local function animJson()
-		local ok, service = pcall(function() return game:GetService("HttpService") end)
-		if ok then return service end
-		return nil
-	end
-	local function loadAnimFavs()
-		local data = nil
-		pcall(function()
-			if not (isfile and readfile and isfile(ANIM_FAV_FILE)) then return end
-			local json = animJson()
-			if json then data = json:JSONDecode(readfile(ANIM_FAV_FILE)) end
-		end)
-		if type(data) ~= "table" then return end
-		for _, id in ipairs(data) do
-			ANIM_FAV[tostring(id)] = true
-		end
-	end
-	local function saveAnimFavs()
-		pcall(function()
-			if not writefile then return end
-			local json = animJson()
-			if not json then return end
-			local ids = {}
-			for id in pairs(ANIM_FAV) do
-				ids[#ids + 1] = tonumber(id) or id
-			end
-			writefile(ANIM_FAV_FILE, json:JSONEncode(ids))
-		end)
-	end
-	loadAnimFavs()
-
-	local animSearch = Instance.new("TextBox")
-	animSearch.Size = UDim2.new(1, -20, 0, 28)
-	animSearch.Position = UDim2.fromOffset(10, 42)
-	animSearch.BackgroundColor3 = PANEL
-	animSearch.TextColor3 = TEXT
-	animSearch.PlaceholderColor3 = MUTED
-	animSearch.PlaceholderText = "Search animations..."
-	animSearch.Font = Enum.Font.Gotham
-	animSearch.TextSize = 13
-	animSearch.Text = ""
-	animSearch.ClearTextOnFocus = false
-	animSearch.Parent = animListPage
-	Instance.new("UICorner", animSearch).CornerRadius = UDim.new(0, 8)
-
-	local animTabRow = Instance.new("Frame")
-	animTabRow.Size = UDim2.new(1, -20, 0, 28)
-	animTabRow.Position = UDim2.fromOffset(10, 76)
-	animTabRow.BackgroundTransparency = 1
-	animTabRow.Parent = animListPage
-
-	local animTabs = {}
-	local function refreshAnimTabs()
-		for key, b in pairs(animTabs) do
-			local on = (animTab == key)
-			b.BackgroundColor3 = on and PURPLE_DIM or PANEL
-			b.TextColor3 = on and TEXT or MUTED
-		end
-	end
-	do
-		local allBtn = Instance.new("TextButton")
-		allBtn.Size = UDim2.new(0.5, -4, 1, 0)
-		allBtn.Position = UDim2.fromOffset(0, 0)
-		allBtn.BackgroundColor3 = PURPLE_DIM
-		allBtn.Text = "All"
-		allBtn.TextSize = 12
-		allBtn.Font = Enum.Font.GothamBold
-		allBtn.TextColor3 = TEXT
-		allBtn.Parent = animTabRow
-		Instance.new("UICorner", allBtn).CornerRadius = UDim.new(0, 6)
-		animTabs.all = allBtn
-
-		local favBtn = Instance.new("TextButton")
-		favBtn.Size = UDim2.new(0.5, -4, 1, 0)
-		favBtn.Position = UDim2.new(0.5, 4, 0, 0)
-		favBtn.BackgroundColor3 = PANEL
-		favBtn.Text = "★ Favorites"
-		favBtn.TextSize = 12
-		favBtn.Font = Enum.Font.GothamBold
-		favBtn.TextColor3 = MUTED
-		favBtn.Parent = animTabRow
-		Instance.new("UICorner", favBtn).CornerRadius = UDim.new(0, 6)
-		animTabs.fav = favBtn
-	end
-
-	local animScroll = Instance.new("ScrollingFrame")
-	animScroll.Size = UDim2.new(1, -16, 1, -112)
-	animScroll.Position = UDim2.fromOffset(8, 110)
-	animScroll.BackgroundTransparency = 1
-	animScroll.BorderSizePixel = 0
-	animScroll.ScrollBarThickness = 4
-	animScroll.ScrollBarImageColor3 = PURPLE
-	animScroll.Parent = animListPage
-	local animLayout = Instance.new("UIListLayout")
-	animLayout.Padding = UDim.new(0, 4)
-	animLayout.Parent = animScroll
-	animLayout:GetPropertyChangedSignal("AbsoluteContentSize"):Connect(function()
-		animScroll.CanvasSize = UDim2.new(0, 0, 0, animLayout.AbsoluteContentSize.Y + 8)
-	end)
-
-	local currentAnimCat = nil
-
-	local function showAnimCats()
-		animCatPage.Visible = true
-		animListPage.Visible = false
-		aTitle.Text = "Animations"
-	end
-
-	local function rebuildAnimList(filter)
-		for _, c in ipairs(animScroll:GetChildren()) do
-			if c:IsA("TextButton") or c:IsA("TextLabel") or c:IsA("Frame") then
-				c:Destroy()
-			end
-		end
-		filter = string.lower(filter or "")
-		local list = ANIMATIONS[currentAnimCat] or {}
-		local shown = 0
-		for _, entry in ipairs(list) do
-			local key = tostring(entry.id)
-			local fav = ANIM_FAV[key] == true
-			local nameMatch = (filter == "" or string.find(string.lower(entry.name), filter, 1, true) ~= nil)
-			if nameMatch and (animTab == "all" or fav) then
-				shown = shown + 1
-				local row = Instance.new("Frame")
-				row.Size = UDim2.new(1, -4, 0, 34)
-				row.BackgroundColor3 = PANEL
-				row.Parent = animScroll
-				Instance.new("UICorner", row).CornerRadius = UDim.new(0, 8)
-
-				local b = Instance.new("TextButton")
-				b.Size = UDim2.new(1, -40, 1, 0)
-				b.Position = UDim2.fromOffset(0, 0)
-				b.BackgroundTransparency = 1
-				b.TextColor3 = TEXT
-				b.Font = Enum.Font.Gotham
-				b.TextSize = 13
-				b.TextXAlignment = Enum.TextXAlignment.Left
-				b.Text = "  " .. entry.name
-				b.Parent = row
-				local idRef, catRef, nameRef = entry.id, currentAnimCat, entry.name
-				b.MouseButton1Click:Connect(function()
-					if applyCharacterAnim(catRef, idRef) then
-						pcall(function() showToast("Applied " .. nameRef .. " to " .. catRef, 2) end)
-					else
-						pcall(function() showToast("Could not apply (no Animate script?)", 2) end)
-					end
-				end)
-
-				local star = Instance.new("TextButton")
-				star.Size = UDim2.fromOffset(34, 34)
-				star.Position = UDim2.new(1, -34, 0, 0)
-				star.BackgroundTransparency = 1
-				star.Text = fav and "★" or "☆"
-				star.TextSize = 16
-				star.Font = Enum.Font.GothamBold
-				star.TextColor3 = fav and ON or MUTED
-				star.Parent = row
-				star.MouseButton1Click:Connect(function()
-					local k = tostring(idRef)
-					if ANIM_FAV[k] then
-						ANIM_FAV[k] = nil
-						star.Text = "☆"
-						star.TextColor3 = MUTED
-					else
-						ANIM_FAV[k] = true
-						star.Text = "★"
-						star.TextColor3 = ON
-					end
-					saveAnimFavs()
-					if animTab == "fav" then
-						rebuildAnimList(animSearch.Text)
-					end
-				end)
-			end
-		end
-		if shown == 0 then
-			local h = Instance.new("TextLabel")
-			h.Size = UDim2.new(1, -8, 0, 48)
-			h.BackgroundTransparency = 1
-			h.Font = Enum.Font.Gotham
-			h.TextSize = 12
-			h.TextColor3 = MUTED
-			h.TextWrapped = true
-			if animTab == "fav" then
-				h.Text = "No favorite animations yet — tap ☆ on any anim to save it here."
-			elseif ANIM_SRC.error then
-				h.Text = "anims file: " .. ANIM_SRC.error
-			else
-				h.Text = "Nothing matches that search."
-			end
-			h.Parent = animScroll
-		end
-		task.defer(function()
-			animScroll.CanvasSize = UDim2.new(0, 0, 0, animLayout.AbsoluteContentSize.Y + 8)
-		end)
-	end
-
-	local function showAnimList(cat)
-		currentAnimCat = cat
-		animCatPage.Visible = false
-		animListPage.Visible = true
-		aTitle.Text = "Anims · " .. cat
-		animCatLbl.Text = string.upper(cat)
-		animSearch.Text = ""
-		animTab = "all"
-		refreshAnimTabs()
-		rebuildAnimList("")
-	end
-
-	for key, b in pairs(animTabs) do
-		b.MouseButton1Click:Connect(function()
-			animTab = key
-			refreshAnimTabs()
-			rebuildAnimList(animSearch.Text)
-		end)
-	end
-
-	local catLayout = Instance.new("UIListLayout")
-	catLayout.Padding = UDim.new(0, 6)
-	catLayout.SortOrder = Enum.SortOrder.LayoutOrder
-	catLayout.Parent = animCatPage
-	local catPad = Instance.new("UIPadding")
-	catPad.PaddingTop = UDim.new(0, 6)
-	catPad.PaddingBottom = UDim.new(0, 8)
-	catPad.PaddingLeft = UDim.new(0, 4)
-	catPad.PaddingRight = UDim.new(0, 4)
-	catPad.Parent = animCatPage
-	catLayout:GetPropertyChangedSignal("AbsoluteContentSize"):Connect(function()
-		animCatPage.CanvasSize = UDim2.new(0, 0, 0, catLayout.AbsoluteContentSize.Y + 16)
-	end)
-
-	for i, cat in ipairs(ANIM_SRC.categories) do
-		local b = Instance.new("TextButton")
-		b.Size = UDim2.new(1, 0, 0, 36)
-		b.BackgroundColor3 = PANEL
-		b.TextColor3 = TEXT
-		b.Font = Enum.Font.GothamBold
-		b.TextSize = 13
-		b.Text = string.upper(cat:sub(1, 1)) .. cat:sub(2)
-		b.LayoutOrder = i
-		b.Parent = animCatPage
-		Instance.new("UICorner", b).CornerRadius = UDim.new(0, 8)
-		local c = cat
-		b.MouseButton1Click:Connect(function() showAnimList(c) end)
-	end
-
-	animBack.MouseButton1Click:Connect(showAnimCats)
-	animSearch:GetPropertyChangedSignal("Text"):Connect(function()
-		rebuildAnimList(animSearch.Text)
-	end)
-
-	local function setAnimsOpen(state)
-		animsOpen = state
-		animsPanel.Visible = animsOpen
-		local ab = getgenv().SoloAnimsBtn
-		if ab then
-			ab.BackgroundColor3 = animsOpen and PURPLE_DIM or PURPLE
-		end
-		if animsOpen then
-			animLoad()
-			showAnimCats()
-		end
-	end
-	getgenv().SoloAnimsClose = function()
-		setAnimsOpen(false)
-	end
-	getgenv().SoloAnimsBtn.MouseButton1Click:Connect(function()
-		setAnimsOpen(not animsOpen)
-	end)
-	aClose.MouseButton1Click:Connect(function()
-		setAnimsOpen(false)
-	end)
-	makeDraggable(aHeader, animsPanel)
-end
-buildAnimsPanel()
-end
 
 local function buildChatPanel()
 	local chatPanel = Instance.new("Frame")
 	chatPanel.Size = UDim2.fromOffset(340, 280)
 	chatPanel.Position = UDim2.new(0.5, -170, 0.5, -140)
-	chatPanel.BackgroundColor3 = BG
+	chatPanel.BackgroundColor3 = COL.BG
 	chatPanel.Visible = false
 	chatPanel.Parent = gui
 	Instance.new("UICorner", chatPanel).CornerRadius = UDim.new(0, 12)
-	Instance.new("UIStroke", chatPanel).Color = PURPLE
+	Instance.new("UIStroke", chatPanel).Color = COL.PURPLE
 
 	local cHeader = Instance.new("Frame")
 	cHeader.Size = UDim2.new(1, 0, 0, 40)
-	cHeader.BackgroundColor3 = PANEL
+	cHeader.BackgroundColor3 = COL.PANEL
 	cHeader.BorderSizePixel = 0
 	cHeader.Parent = chatPanel
 	Instance.new("UICorner", cHeader).CornerRadius = UDim.new(0, 12)
 	local cHeaderFix = Instance.new("Frame")
 	cHeaderFix.Size = UDim2.new(1, 0, 0, 12)
 	cHeaderFix.Position = UDim2.new(0, 0, 1, -12)
-	cHeaderFix.BackgroundColor3 = PANEL
+	cHeaderFix.BackgroundColor3 = COL.PANEL
 	cHeaderFix.BorderSizePixel = 0
 	cHeaderFix.Parent = cHeader
 
@@ -5222,7 +5649,7 @@ local function buildChatPanel()
 	cTitle.Position = UDim2.fromOffset(14, 0)
 	cTitle.Font = Enum.Font.GothamBold
 	cTitle.TextSize = 15
-	cTitle.TextColor3 = PURPLE
+	cTitle.TextColor3 = COL.PURPLE
 	cTitle.TextXAlignment = Enum.TextXAlignment.Left
 	cTitle.Text = "Chat + Translate"
 	cTitle.Parent = cHeader
@@ -5230,11 +5657,11 @@ local function buildChatPanel()
 	local cClose = Instance.new("TextButton")
 	cClose.Size = UDim2.fromOffset(48, 28)
 	cClose.Position = UDim2.new(1, -56, 0.5, -14)
-	cClose.BackgroundColor3 = PURPLE_DIM
+	cClose.BackgroundColor3 = COL.PURPLE_DIM
 	cClose.Text = "Close"
 	cClose.TextSize = 12
 	cClose.Font = Enum.Font.GothamBold
-	cClose.TextColor3 = TEXT
+	cClose.TextColor3 = COL.TEXT
 	cClose.Parent = cHeader
 	Instance.new("UICorner", cClose).CornerRadius = UDim.new(0, 6)
 
@@ -5242,7 +5669,7 @@ local function buildChatPanel()
 	local langBar = Instance.new("Frame")
 	langBar.Size = UDim2.new(1, -16, 0, 26)
 	langBar.Position = UDim2.fromOffset(8, 46)
-	langBar.BackgroundColor3 = PANEL
+	langBar.BackgroundColor3 = COL.PANEL
 	langBar.Parent = chatPanel
 	Instance.new("UICorner", langBar).CornerRadius = UDim.new(0, 7)
 
@@ -5258,17 +5685,17 @@ local function buildChatPanel()
 	langBtn.TextXAlignment = Enum.TextXAlignment.Left
 	langBtn.Font = Enum.Font.GothamBold
 	langBtn.TextSize = 12
-	langBtn.TextColor3 = PURPLE
+	langBtn.TextColor3 = COL.PURPLE
 	langBtn.Parent = langBar
 
 	local langClear = Instance.new("TextButton")
 	langClear.Size = UDim2.fromOffset(28, 22)
 	langClear.Position = UDim2.new(1, -30, 0.5, -11)
-	langClear.BackgroundColor3 = RED
+	langClear.BackgroundColor3 = COL.RED
 	langClear.Text = "✖️"
 	langClear.TextSize = 11
 	langClear.Font = Enum.Font.GothamBold
-	langClear.TextColor3 = TEXT
+	langClear.TextColor3 = COL.TEXT
 	langClear.Visible = false
 	langClear.Parent = langBar
 	Instance.new("UICorner", langClear).CornerRadius = UDim.new(0, 5)
@@ -5276,20 +5703,20 @@ local function buildChatPanel()
 	local langMenu = Instance.new("Frame")
 	langMenu.Size = UDim2.new(1, -16, 1, -162)
 	langMenu.Position = UDim2.fromOffset(8, 96)
-	langMenu.BackgroundColor3 = PANEL
+	langMenu.BackgroundColor3 = COL.PANEL
 	langMenu.BorderSizePixel = 0
 	langMenu.Visible = false
 	langMenu.ZIndex = 20
 	langMenu.Parent = chatPanel
 	Instance.new("UICorner", langMenu).CornerRadius = UDim.new(0, 8)
-	Instance.new("UIStroke", langMenu).Color = PURPLE
+	Instance.new("UIStroke", langMenu).Color = COL.PURPLE
 
 	local langSearch = Instance.new("TextBox")
 	langSearch.Size = UDim2.new(1, -8, 0, 24)
 	langSearch.Position = UDim2.fromOffset(4, 4)
-	langSearch.BackgroundColor3 = BG
-	langSearch.TextColor3 = TEXT
-	langSearch.PlaceholderColor3 = MUTED
+	langSearch.BackgroundColor3 = COL.BG
+	langSearch.TextColor3 = COL.TEXT
+	langSearch.PlaceholderColor3 = COL.MUTED
 	langSearch.PlaceholderText = "Search languages (name or code)"
 	langSearch.Font = Enum.Font.Gotham
 	langSearch.TextSize = 12
@@ -5305,7 +5732,7 @@ local function buildChatPanel()
 	langScroll.BackgroundTransparency = 1
 	langScroll.BorderSizePixel = 0
 	langScroll.ScrollBarThickness = 4
-	langScroll.ScrollBarImageColor3 = PURPLE
+	langScroll.ScrollBarImageColor3 = COL.PURPLE
 	langScroll.CanvasSize = UDim2.new(0, 0, 0, 0)
 	langScroll.ZIndex = 21
 	langScroll.Parent = langMenu
@@ -5322,11 +5749,11 @@ local function buildChatPanel()
 	local cMethod = Instance.new("TextButton")
 	cMethod.Size = UDim2.fromOffset(60, 22)
 	cMethod.Position = UDim2.new(1, -122, 0.5, -11)
-	cMethod.BackgroundColor3 = PURPLE_DIM
+	cMethod.BackgroundColor3 = COL.PURPLE_DIM
 	cMethod.Text = CHAT.methodShort()
 	cMethod.Font = Enum.Font.GothamBold
 	cMethod.TextSize = 9
-	cMethod.TextColor3 = TEXT
+	cMethod.TextColor3 = COL.TEXT
 	cMethod.Parent = cHeader
 	Instance.new("UICorner", cMethod).CornerRadius = UDim.new(0, 5)
 
@@ -5334,13 +5761,13 @@ local function buildChatPanel()
 	methodMenu.Size = UDim2.new(1, -16, 0, 0)
 	methodMenu.AutomaticSize = Enum.AutomaticSize.Y
 	methodMenu.Position = UDim2.fromOffset(8, 44)
-	methodMenu.BackgroundColor3 = PANEL
+	methodMenu.BackgroundColor3 = COL.PANEL
 	methodMenu.BorderSizePixel = 0
 	methodMenu.Visible = false
 	methodMenu.ZIndex = 30
 	methodMenu.Parent = chatPanel
 	Instance.new("UICorner", methodMenu).CornerRadius = UDim.new(0, 8)
-	Instance.new("UIStroke", methodMenu).Color = PURPLE
+	Instance.new("UIStroke", methodMenu).Color = COL.PURPLE
 	local methodPad = Instance.new("UIPadding", methodMenu)
 	methodPad.PaddingTop = UDim.new(0, 4)
 	methodPad.PaddingBottom = UDim.new(0, 4)
@@ -5353,8 +5780,8 @@ local function buildChatPanel()
 	local function addMethodRow(label, mode)
 		local b = Instance.new("TextButton")
 		b.Size = UDim2.new(1, 0, 0, 28)
-		b.BackgroundColor3 = BG
-		b.TextColor3 = TEXT
+		b.BackgroundColor3 = COL.BG
+		b.TextColor3 = COL.TEXT
 		b.Font = Enum.Font.Gotham
 		b.TextSize = 11
 		b.TextXAlignment = Enum.TextXAlignment.Left
@@ -5377,10 +5804,10 @@ local function buildChatPanel()
 	local function refreshMethodUi()
 		local mode = CHAT.method or "auto"
 		cMethod.Text = CHAT.methodShort(mode)
-		cMethod.BackgroundColor3 = (mode == "openrouter") and PANEL or PURPLE_DIM
+		cMethod.BackgroundColor3 = (mode == "openrouter") and COL.PANEL or COL.PURPLE_DIM
 		for i, row in ipairs(methodRows) do
 			local on = ({"auto", "google", "openrouter"})[i] == mode
-			row.TextColor3 = on and PURPLE or TEXT
+			row.TextColor3 = on and COL.PURPLE or COL.TEXT
 		end
 	end
 
@@ -5399,7 +5826,7 @@ local function buildChatPanel()
 	chatScroll.BackgroundTransparency = 1
 	chatScroll.BorderSizePixel = 0
 	chatScroll.ScrollBarThickness = 4
-	chatScroll.ScrollBarImageColor3 = PURPLE
+	chatScroll.ScrollBarImageColor3 = COL.PURPLE
 	chatScroll.CanvasSize = UDim2.new(0, 0, 0, 0)
 	chatScroll.Parent = chatPanel
 	local chatLayout = Instance.new("UIListLayout")
@@ -5414,7 +5841,7 @@ local function buildChatPanel()
 	local replyBar = Instance.new("Frame")
 	replyBar.Size = UDim2.new(1, -16, 0, 56)
 	replyBar.Position = UDim2.new(0, 8, 1, -64)
-	replyBar.BackgroundColor3 = PANEL
+	replyBar.BackgroundColor3 = COL.PANEL
 	replyBar.Parent = chatPanel
 	Instance.new("UICorner", replyBar).CornerRadius = UDim.new(0, 8)
 
@@ -5424,7 +5851,7 @@ local function buildChatPanel()
 	replyHint.Position = UDim2.fromOffset(8, 2)
 	replyHint.Font = Enum.Font.Gotham
 	replyHint.TextSize = 10
-	replyHint.TextColor3 = MUTED
+	replyHint.TextColor3 = COL.MUTED
 	replyHint.TextXAlignment = Enum.TextXAlignment.Left
 	replyHint.TextTruncate = Enum.TextTruncate.AtEnd
 	replyHint.Text = "Type message..."
@@ -5433,9 +5860,9 @@ local function buildChatPanel()
 	local replyBox = Instance.new("TextBox")
 	replyBox.Size = UDim2.new(1, -70, 0, 28)
 	replyBox.Position = UDim2.fromOffset(8, 20)
-	replyBox.BackgroundColor3 = BG
-	replyBox.TextColor3 = TEXT
-	replyBox.PlaceholderColor3 = MUTED
+	replyBox.BackgroundColor3 = COL.BG
+	replyBox.TextColor3 = COL.TEXT
+	replyBox.PlaceholderColor3 = COL.MUTED
 	replyBox.PlaceholderText = "Say something..."
 	replyBox.Font = Enum.Font.Gotham
 	replyBox.TextSize = 13
@@ -5447,18 +5874,18 @@ local function buildChatPanel()
 	local sendBtn = Instance.new("TextButton")
 	sendBtn.Size = UDim2.fromOffset(50, 28)
 	sendBtn.Position = UDim2.new(1, -58, 0, 20)
-	sendBtn.BackgroundColor3 = PURPLE
+	sendBtn.BackgroundColor3 = COL.PURPLE
 	sendBtn.Text = "Send"
 	sendBtn.Font = Enum.Font.GothamBold
 	sendBtn.TextSize = 12
-	sendBtn.TextColor3 = TEXT
+	sendBtn.TextColor3 = COL.TEXT
 	sendBtn.Parent = replyBar
 	Instance.new("UICorner", sendBtn).CornerRadius = UDim.new(0, 6)
 
 	local function setChatOpen(state)
 		chatOpen = state
 		chatPanel.Visible = chatOpen
-		chatBtn.BackgroundColor3 = chatOpen and PURPLE_DIM or PURPLE
+		chatBtn.BackgroundColor3 = chatOpen and COL.PURPLE_DIM or COL.PURPLE
 		if not chatOpen then langMenu.Visible = false end
 	end
 	chatBtn.MouseButton1Click:Connect(function()
@@ -5493,15 +5920,15 @@ local function buildChatPanel()
 				hint = hint .. " in " .. LANG.displayName(code)
 			end
 			replyHint.Text = hint .. " - 1 request when you send"
-			replyHint.TextColor3 = ON
+			replyHint.TextColor3 = COL.ON
 		elseif (CHAT.speakLang or "auto") == "auto" then
 			langBtn.Text = "Speak in: Auto (as typed)  🔽"
 			replyHint.Text = "Type message (tap a line to reply, 🌐 to translate)"
-			replyHint.TextColor3 = MUTED
+			replyHint.TextColor3 = COL.MUTED
 		else
 			langBtn.Text = "Speak in: " .. LANG.displayName(CHAT.speakLang) .. " 🔽"
 			replyHint.Text = "Your text will be translated to " .. LANG.displayName(CHAT.speakLang)
-			replyHint.TextColor3 = MUTED
+			replyHint.TextColor3 = COL.MUTED
 		end
 		langClear.Visible = reply ~= nil
 	end
@@ -5509,10 +5936,10 @@ local function buildChatPanel()
 	local function refreshSendUi()
 		if CHAT.sending then
 			sendBtn.Text = "…"
-			sendBtn.BackgroundColor3 = OFF
+			sendBtn.BackgroundColor3 = COL.OFF
 		else
 			sendBtn.Text = "Send"
-			sendBtn.BackgroundColor3 = PURPLE
+			sendBtn.BackgroundColor3 = COL.PURPLE
 		end
 	end
 
@@ -5541,13 +5968,13 @@ local function buildChatPanel()
 		if msg._textLbl then
 			if msg.state == "translated" and msg.translated then
 				msg._textLbl.Text = msg.translated
-				msg._textLbl.TextColor3 = TEXT
+				msg._textLbl.TextColor3 = COL.TEXT
 			elseif msg.state == "error" then
 				msg._textLbl.Text = msg.original .. "\n" .. utf8.char(9888) .. " " .. (msg.err or "translation failed")
-				msg._textLbl.TextColor3 = RED
+				msg._textLbl.TextColor3 = COL.RED
 			else
 				msg._textLbl.Text = msg.display
-				msg._textLbl.TextColor3 = TEXT
+				msg._textLbl.TextColor3 = COL.TEXT
 			end
 		end
 		if msg._trBtn then
@@ -5565,7 +5992,7 @@ local function buildChatPanel()
 		local row = Instance.new("Frame")
 		row.Size = UDim2.new(1, -4, 0, 0)
 		row.AutomaticSize = Enum.AutomaticSize.Y
-		row.BackgroundColor3 = PANEL
+		row.BackgroundColor3 = COL.PANEL
 		row.Parent = chatScroll
 		Instance.new("UICorner", row).CornerRadius = UDim.new(0, 8)
 		local pad = Instance.new("UIPadding", row)
@@ -5579,7 +6006,7 @@ local function buildChatPanel()
 		nameLbl.Size = UDim2.new(1, -70, 0, 16)
 		nameLbl.Font = Enum.Font.GothamBold
 		nameLbl.TextSize = 12
-		nameLbl.TextColor3 = PURPLE
+		nameLbl.TextColor3 = COL.PURPLE
 		nameLbl.TextXAlignment = Enum.TextXAlignment.Left
 		nameLbl.TextTruncate = Enum.TextTruncate.AtEnd
 		nameLbl.Parent = row
@@ -5591,7 +6018,7 @@ local function buildChatPanel()
 		textLbl.Position = UDim2.fromOffset(0, 18)
 		textLbl.Font = Enum.Font.Gotham
 		textLbl.TextSize = 13
-		textLbl.TextColor3 = TEXT
+		textLbl.TextColor3 = COL.TEXT
 		textLbl.TextXAlignment = Enum.TextXAlignment.Left
 		textLbl.TextWrapped = true
 		textLbl.Parent = row
@@ -5603,11 +6030,11 @@ local function buildChatPanel()
 		local trBtn = Instance.new("TextButton")
 		trBtn.Size = UDim2.fromOffset(28, 22)
 		trBtn.Position = UDim2.new(1, -60, 0, 0)
-		trBtn.BackgroundColor3 = PURPLE_DIM
+		trBtn.BackgroundColor3 = COL.PURPLE_DIM
 		trBtn.Text = "🌐"
 		trBtn.TextSize = 12
 		trBtn.Font = Enum.Font.GothamBold
-		trBtn.TextColor3 = TEXT
+		trBtn.TextColor3 = COL.TEXT
 		trBtn.Parent = row
 		Instance.new("UICorner", trBtn).CornerRadius = UDim.new(0, 4)
 		msg._trBtn = trBtn
@@ -5615,11 +6042,11 @@ local function buildChatPanel()
 		local rpBtn = Instance.new("TextButton")
 		rpBtn.Size = UDim2.fromOffset(28, 22)
 		rpBtn.Position = UDim2.new(1, -28, 0, 0)
-		rpBtn.BackgroundColor3 = PURPLE_DIM
+		rpBtn.BackgroundColor3 = COL.PURPLE_DIM
 		rpBtn.Text = "↩️"
 		rpBtn.TextSize = 12
 		rpBtn.Font = Enum.Font.GothamBold
-		rpBtn.TextColor3 = TEXT
+		rpBtn.TextColor3 = COL.TEXT
 		rpBtn.Parent = row
 		Instance.new("UICorner", rpBtn).CornerRadius = UDim.new(0, 4)
 
@@ -5670,7 +6097,7 @@ local function buildChatPanel()
 	keysStatus.Position = UDim2.fromOffset(14, 2)
 	keysStatus.Font = Enum.Font.GothamMedium
 	keysStatus.TextSize = 11
-	keysStatus.TextColor3 = TEXT
+	keysStatus.TextColor3 = COL.TEXT
 	keysStatus.TextXAlignment = Enum.TextXAlignment.Left
 	keysStatus.Text = "OpenRouter keys"
 	keysStatus.Parent = keysPage
@@ -5678,7 +6105,7 @@ local function buildChatPanel()
 	local keysScroll = Instance.new("ScrollingFrame")
 	keysScroll.Size = UDim2.new(1, -20, 0, 64)
 	keysScroll.Position = UDim2.fromOffset(10, 26)
-	keysScroll.BackgroundColor3 = PANEL
+	keysScroll.BackgroundColor3 = COL.PANEL
 	keysScroll.BorderSizePixel = 0
 	keysScroll.ScrollBarThickness = 4
 	keysScroll.CanvasSize = UDim2.new(0, 0, 0, 0)
@@ -5698,7 +6125,7 @@ local function buildChatPanel()
 			local row = Instance.new("Frame")
 			row.Size = UDim2.new(1, -8, 0, 28)
 			row.Position = UDim2.fromOffset(4, 3 + (i - 1) * 30)
-			row.BackgroundColor3 = BG
+			row.BackgroundColor3 = COL.BG
 			row.BorderSizePixel = 0
 			row.Parent = keysScroll
 			Instance.new("UICorner", row).CornerRadius = UDim.new(0, 6)
@@ -5717,7 +6144,7 @@ local function buildChatPanel()
 			lab.Position = UDim2.fromOffset(8, 0)
 			lab.Font = Enum.Font.Code
 			lab.TextSize = 11
-			lab.TextColor3 = TEXT
+			lab.TextColor3 = COL.TEXT
 			lab.TextXAlignment = Enum.TextXAlignment.Left
 			lab.TextTruncate = Enum.TextTruncate.AtEnd
 			lab.Text = i .. ". " .. API.maskKey(key) .. tag
@@ -5731,7 +6158,7 @@ local function buildChatPanel()
 			state.Position = UDim2.new(1, -30, 0, 0)
 			state.Font = Enum.Font.Gotham
 			state.TextSize = 10
-			state.TextColor3 = (API.keyStatus(key) == "ready") and ON or MUTED
+			state.TextColor3 = (API.keyStatus(key) == "ready") and COL.ON or COL.MUTED
 			state.TextXAlignment = Enum.TextXAlignment.Right
 			state.Text = API.keyStatus(key)
 			state.Parent = row
@@ -5740,11 +6167,11 @@ local function buildChatPanel()
 				local del = Instance.new("TextButton")
 				del.Size = UDim2.fromOffset(18, 18)
 				del.Position = UDim2.new(1, -22, 0.5, -9)
-				del.BackgroundColor3 = RED
+				del.BackgroundColor3 = COL.RED
 				del.Text = "x"
 				del.Font = Enum.Font.GothamBold
 				del.TextSize = 10
-				del.TextColor3 = TEXT
+				del.TextColor3 = COL.TEXT
 				del.Parent = row
 				Instance.new("UICorner", del).CornerRadius = UDim.new(0, 5)
 				del.MouseButton1Click:Connect(function()
@@ -5760,8 +6187,8 @@ local function buildChatPanel()
 	local keyBox = Instance.new("TextBox")
 	keyBox.Size = UDim2.new(1, -84, 0, 28)
 	keyBox.Position = UDim2.fromOffset(14, 94)
-	keyBox.BackgroundColor3 = PANEL
-	keyBox.TextColor3 = TEXT
+	keyBox.BackgroundColor3 = COL.PANEL
+	keyBox.TextColor3 = COL.TEXT
 	keyBox.PlaceholderColor3 = Color3.fromRGB(120, 110, 140)
 	keyBox.PlaceholderText = "sk-or-v1-..."
 	keyBox.Text = ""
@@ -5770,16 +6197,16 @@ local function buildChatPanel()
 	keyBox.TextSize = 11
 	keyBox.Parent = keysPage
 	Instance.new("UICorner", keyBox).CornerRadius = UDim.new(0, 8)
-	Instance.new("UIStroke", keyBox).Color = PURPLE_DIM
+	Instance.new("UIStroke", keyBox).Color = COL.PURPLE_DIM
 
 	local keyAddBtn = Instance.new("TextButton")
 	keyAddBtn.Size = UDim2.fromOffset(54, 28)
 	keyAddBtn.Position = UDim2.new(1, -68, 0, 94)
-	keyAddBtn.BackgroundColor3 = PURPLE
+	keyAddBtn.BackgroundColor3 = COL.PURPLE
 	keyAddBtn.Text = "Add"
 	keyAddBtn.Font = Enum.Font.GothamBold
 	keyAddBtn.TextSize = 12
-	keyAddBtn.TextColor3 = TEXT
+	keyAddBtn.TextColor3 = COL.TEXT
 	keyAddBtn.Parent = keysPage
 	Instance.new("UICorner", keyAddBtn).CornerRadius = UDim.new(0, 8)
 
@@ -5798,7 +6225,7 @@ local function buildChatPanel()
 	keysHint.Position = UDim2.fromOffset(14, 126)
 	keysHint.Font = Enum.Font.Gotham
 	keysHint.TextSize = 10
-	keysHint.TextColor3 = MUTED
+	keysHint.TextColor3 = COL.MUTED
 	keysHint.TextXAlignment = Enum.TextXAlignment.Left
 	keysHint.TextWrapped = true
 	keysHint.Text = "Tried in order. A limited or rejected key rests and the next one answers the same request. Keys are saved in keys.json for the next session."
@@ -5809,10 +6236,10 @@ local function buildChatPanel()
 		wpPage.Visible = false
 		uiPage.Visible = false
 		keysPage.Visible = true
-		mainTabBtn.BackgroundColor3 = PANEL
-		wpTabBtn.BackgroundColor3 = PANEL
-		uiTabBtn.BackgroundColor3 = PANEL
-		keysTabBtn.BackgroundColor3 = PURPLE
+		mainTabBtn.BackgroundColor3 = COL.PANEL
+		wpTabBtn.BackgroundColor3 = COL.PANEL
+		uiTabBtn.BackgroundColor3 = COL.PANEL
+		keysTabBtn.BackgroundColor3 = COL.PURPLE
 		refreshKeysPage()
 	end
 	keysTabBtn.MouseButton1Click:Connect(showKeysTab)
@@ -5831,8 +6258,8 @@ local function buildChatPanel()
 	local function addLangRow(text, code)
 		local b = Instance.new("TextButton")
 		b.Size = UDim2.new(1, -4, 0, 28)
-		b.BackgroundColor3 = BG
-		b.TextColor3 = TEXT
+		b.BackgroundColor3 = COL.BG
+		b.TextColor3 = COL.TEXT
 		b.Font = Enum.Font.Gotham
 		b.TextSize = 12
 		b.TextXAlignment = Enum.TextXAlignment.Left
@@ -5880,8 +6307,8 @@ local function buildChatPanel()
 		if shown == 0 then
 			local b = Instance.new("TextButton")
 			b.Size = UDim2.new(1, -4, 0, 28)
-			b.BackgroundColor3 = BG
-			b.TextColor3 = MUTED
+			b.BackgroundColor3 = COL.BG
+			b.TextColor3 = COL.MUTED
 			b.Font = Enum.Font.Gotham
 			b.TextSize = 12
 			b.TextXAlignment = Enum.TextXAlignment.Left
@@ -5931,3 +6358,130 @@ buildChatPanel()
 
 refreshUiToggles()
 refreshTornadoBtns()
+;(function()
+-- ███ WATER: FIXED SURFACE 35 · NO WATER DAMAGE · SOLID FLOOR ███
+-- No detection, no scanning, no logging. The water surface is 35.
+-- An invisible anchored plate sits at 35 so you always have ground, and if you
+-- ever drop below it you are put back on top of it with full health - which is
+-- what stops the game's server-side "-7 health per tick" drowning.
+if not (workspace and player and RunService and Enum) then return end
+
+	local LEVEL = 35              -- water surface. change this one number to move it.
+	local PAD_SIZE = 1400
+	local ISLAND_MODELS = { "Structure", "Island", "Map", "MapParts" }
+	local DAMAGE_SCRIPTS = { FallDamageScript = true, CharacterScript = true }
+
+	local plate = nil
+	local islandParts = {}
+	local lastScan = 0
+
+	local function makePlate()
+		if plate and plate.Parent then return plate end
+		local part = Instance.new("Part")
+		part.Name = "WandWaterFloor"
+		part.Size = Vector3.new(PAD_SIZE, 0.4, PAD_SIZE)
+		part.CFrame = CFrame.new(Vector3.new(0, LEVEL - 0.2, 0))
+		part.Anchored = true
+		part.CanCollide = true
+		part.CanTouch = false
+		part.Transparency = 1
+		part.Locked = true
+		pcall(function() part.CanQuery = false end)
+		part.Parent = workspace
+		plate = part
+		return part
+	end
+
+	local function solidifyIsland()
+		for _, name in ipairs(ISLAND_MODELS) do
+			local model = workspace:FindFirstChild(name)
+			if model then
+				for _, inst in ipairs(model:GetDescendants()) do
+					if inst:IsA("BasePart") then islandParts[inst] = true end
+				end
+			end
+		end
+	end
+
+	local function holdIsland()
+		for part in pairs(islandParts) do
+			if part.Parent then
+				if not part.Anchored then
+					pcall(function() part.Anchored = true end)
+				end
+			else
+				islandParts[part] = nil
+			end
+		end
+	end
+
+	local function killDamageScripts(char)
+		if not char then return end
+		for _, child in ipairs(char:GetChildren()) do
+			if DAMAGE_SCRIPTS[child.Name] then
+				pcall(function()
+					if child:IsA("BaseScript") then child.Disabled = true end
+					child:Destroy()
+				end)
+			end
+		end
+	end
+
+	local function holdCharacter()
+		local char = player.Character
+		local hum = char and char:FindFirstChildOfClass("Humanoid")
+		local root = char and (char:FindFirstChild("HumanoidRootPart") or char:FindFirstChild("Torso"))
+		local head = char and (char:FindFirstChild("Head") or root)
+		if not (char and hum and root) or hum.Health <= 0 then return end
+
+		pcall(function() hum:SetStateEnabled(Enum.HumanoidStateType.Swimming, false) end)
+		killDamageScripts(char)
+
+		local maxH = hum.MaxHealth
+		if maxH and maxH > 0 and hum.Health < maxH then
+			pcall(function() hum.Health = maxH end)
+		end
+
+		local y = (head and head.Position.Y) or root.Position.Y
+		if y >= LEVEL + 0.5 then return end
+
+		pcall(function() hum.Health = maxH end)
+		local cf = root.CFrame
+		pcall(function()
+			root.CFrame = CFrame.new(Vector3.new(cf.X, LEVEL + 1, cf.Z)) * (cf - cf.Position)
+			root.AssemblyLinearVelocity = Vector3.zero
+		end)
+	end
+
+	if player.Character then
+		killDamageScripts(player.Character)
+		player.Character.ChildAdded:Connect(function(child)
+			if DAMAGE_SCRIPTS[child.Name] then killDamageScripts(player.Character) end
+		end)
+	end
+	player.CharacterAdded:Connect(function(char)
+		task.wait(0.15)
+		killDamageScripts(char)
+		char.ChildAdded:Connect(function(child)
+			if DAMAGE_SCRIPTS[child.Name] then killDamageScripts(char) end
+		end)
+	end)
+
+	makePlate()
+
+	task.spawn(function()
+		while true do
+			pcall(function()
+				local now = os.clock()
+				if now - lastScan > 3 then
+					lastScan = now
+					solidifyIsland()
+				end
+				makePlate()
+				holdIsland()
+				holdCharacter()
+			end)
+			task.wait(0.1)
+		end
+	end)
+end)()
