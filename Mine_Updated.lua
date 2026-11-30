@@ -5974,6 +5974,12 @@ refreshTornadoBtns()
 -- what stops the game's server-side "-7 health per tick" drowning.
 if not (workspace and player and RunService and Enum) then return end
 
+	-- Natural Disaster Survival only (place 189707). In any other game this whole
+	-- module returns immediately: no floor plate, no anchoring, no health edits.
+	local NDS_PLACE = 189707
+	local okPlace, placeId = pcall(function() return game.PlaceId end)
+	if not (okPlace and placeId == NDS_PLACE) then return end
+
 	local LEVEL = 35              -- water surface. change this one number to move it.
 	local PAD_SIZE = 1400
 	local ISLAND_MODELS = { "Structure", "Island", "Map", "MapParts" }
