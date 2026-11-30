@@ -2993,29 +2993,12 @@ do
 
 	FLING.on = false
 	FLING.tool = nil
-	FLING.busy = false
-	FLING.undo = {}
-	FLING.selfOrig = nil
-	FLING.selfParts = nil
-	FLING.stolenRange = nil
-	FLING.fov = 90          -- pixels: how close the cursor must be to snap onto a player
-	FLING.reach = 2000      -- studs: cursor ray length
-	FLING.radius = 30       -- studs: how far around the victim parts are grabbed
-	-- numbers taken from the fling scripts that actually work today (devforum 2026:
-	-- an owner client "can set part velocities to extreme values, which can
-	-- interfere with the physics of other unanchored parts/assemblies, even those
-	-- that are not owned by the exploiter ... often used to fling characters")
-	FLING.speed = 300       -- studs/s our body actually flies at them
-	FLING.impact = 9000     -- studs/s burst while our body is in contact with them
-	FLING.propPower = 12000 -- studs/s given to the props thrown at the victim
-	FLING.spin = 60000      -- rad/s of spin for the props we throw
-	FLING.spinSpeed = 10000 -- rad/s on our own root during the hit
-	FLING.kickUp = 900      -- upward part of the hit
-	FLING.stopDist = 3      -- studs from them where the hit fires
-	FLING.impactFrames = 2  -- contact frames at full power
-	FLING.maxFrames = 150   -- safety cap on flight frames
-	FLING.hold = 1.5        -- and on flight seconds
-	FLING.stay = true       -- stop where we land and keep that spot
+	FLING.holdSpeed = 45    -- studs/s: our own speed cap while flinging, so a hit never launches US
+	FLING.touchPower = 3000 -- studs/s handed to whoever touches the spin
+	FLING.touchSpin = 9000  -- rad/s on their parts as well
+	FLING.touchGap = 0.4    -- seconds between two pushes on the same player
+	FLING.touch = {}        -- Touched connections
+	FLING.touched = {}      -- last push time per player
 
 	-- FLING SAVE is void-rescue only. Client health changes are NOT replicated
 	-- (Humanoid.Health: "This property is not replicated"), so there is no health
@@ -3048,283 +3031,6 @@ do
 		return nil
 	end
 
-	function FLING.validTarget(plr)
-		local char = plr and plr.Character
-		if not char or not char.Parent then return false, "that player has no character loaded" end
-		local hum = char:FindFirstChildOfClass("Humanoid")
-		local hrp = char:FindFirstChild("HumanoidRootPart") or char:FindFirstChild("Torso")
-		if not hum or not hrp then return false, "that player has no loaded body" end
-		if hum.Health <= 0 then return false, "that player is dead" end
-		return true
-	end
-
-	-- the actual player under the cursor. Occlusion-aware, so a wall still blocks us,
-	-- but a hat / limb / thin prop can never steal the click from the player.
-	function FLING.pick()
-		local cam = workspace.CurrentCamera
-		if not cam then return nil end
-		local cursor = UIS:GetMouseLocation()
-		local ray = cam:ViewportPointToRay(cursor.X, cursor.Y)
-
-		local chars = {}
-		for _, plr in ipairs(Players:GetPlayers()) do
-			if plr ~= player and plr.Character then
-				chars[#chars + 1] = plr.Character
-			end
-		end
-		if #chars == 0 then return nil end
-
-		-- 1. how far the cursor line can travel before it hits something solid
-		local occ = RaycastParams.new()
-		occ.FilterType = Enum.RaycastFilterType.Exclude
-		local ignore = {}
-		if player.Character then ignore[#ignore + 1] = player.Character end
-		if FLING.tool then ignore[#ignore + 1] = FLING.tool end
-		if RIDE.tool then ignore[#ignore + 1] = RIDE.tool end
-		occ.FilterDescendantsInstances = ignore
-		occ.IgnoreWater = true
-		local wallHit = workspace:Raycast(ray.Origin, ray.Direction * FLING.reach, occ)
-		local limit = wallHit and wallHit.Distance or FLING.reach
-
-		-- 2. first real player along the cursor line, never past that solid thing
-		local inc = RaycastParams.new()
-		inc.FilterType = Enum.RaycastFilterType.Include
-		inc.FilterDescendantsInstances = chars
-		local hit = workspace:Raycast(ray.Origin, ray.Direction * (limit + 0.5), inc)
-		if hit then
-			local plr = FLING.playerFrom(hit.Instance)
-			if plr then return plr end
-		end
-
-		-- 3. clicked a limb / hat dead on
-		if wallHit then
-			local plr = FLING.playerFrom(wallHit.Instance)
-			if plr then return plr end
-		end
-
-		-- 4. small snap: nearest visible player within FLING.fov pixels of the cursor
-		local camPos = cam.CFrame.Position
-		local best, bestD = nil, FLING.fov
-		for _, plr in ipairs(Players:GetPlayers()) do
-			local char = plr.Character
-			local hrp = char and (char:FindFirstChild("HumanoidRootPart") or char:FindFirstChild("Torso"))
-			local hum = char and char:FindFirstChildOfClass("Humanoid")
-			if plr ~= player and hrp and hum and hum.Health > 0 then
-				local screen, onScreen = cam:WorldToViewportPoint(hrp.Position)
-				local camDist = (hrp.Position - camPos).Magnitude
-				if onScreen and camDist <= limit + 0.5 then
-					local d = (Vector2.new(screen.X, screen.Y) - cursor).Magnitude
-					if d < bestD then
-						best, bestD = plr, d
-					end
-				end
-			end
-		end
-		return best
-	end
-
-	-- do we really hold this part? true = ours, false = someone else's, nil = unknown/auto
-	function FLING.owns(part)
-		local ok, owner = pcall(function() return part:GetNetworkOwner() end)
-		if not ok or owner == nil then return nil end
-		return owner == player
-	end
-
-	function FLING.remember(part)
-		if FLING.undo[part] then return end
-		local rec = { collide = part.CanCollide }
-		local okt, touch = pcall(function() return part.CanTouch end)
-		if okt then rec.touch = touch end
-		pcall(function() rec.vel = part.AssemblyLinearVelocity end)
-		pcall(function() rec.av = part.AssemblyAngularVelocity end)
-		pcall(function() rec.massless = part.Massless end)
-		FLING.undo[part] = rec
-	end
-
-	-- The wand only ever moves OUR OWN body, so it deliberately touches nothing
-	-- shared: no settings().Physics changes, no SimulationRadius on other players,
-	-- no TORN.applyRange. That global poking is what used to break the tornado and
-	-- Float Me part features the moment the wand ran or was switched off.
-	function FLING.grab(on)
-		if on then return end
-		-- nothing was ever taken, so there is nothing to hand back
-		FLING.stolenRange = nil
-	end
-
-	-- every unanchored prop near the victim that is not somebody's body or tool
-	function FLING.collect(center, radius)
-		local list = {}
-		local chars = {}
-		for _, plr in ipairs(Players:GetPlayers()) do
-			if plr.Character then chars[plr.Character] = true end
-		end
-		for _, inst in ipairs(workspace:GetDescendants()) do
-			if inst:IsA("BasePart") and not inst.Anchored and inst.Parent then
-				local keep = true
-				local node = inst
-				while node and node ~= workspace do
-					if chars[node] then keep = false break end
-					if node ~= inst and node:FindFirstChildOfClass("Humanoid") then keep = false break end
-					if node:IsA("Tool") or node:IsA("Accessory") then keep = false break end
-					node = node.Parent
-				end
-				if keep and (inst.Position - center).Magnitude <= radius then
-					list[#list + 1] = inst
-				end
-			end
-		end
-		return list
-	end
-
-	-- throw the grabbed props straight into the victim
-	function FLING.storm(pool, center)
-		if not pool then return end
-		for _, part in ipairs(pool) do
-			if part.Parent and not part.Anchored and FLING.owns(part) ~= false then
-				FLING.remember(part)
-				local delta = center - part.Position
-				local dist = delta.Magnitude
-				local dir = dist > 0.05 and (delta / dist) or Vector3.new(0, 1, 0)
-				pcall(function() part.CanCollide = true end)
-				pcall(function() part.CanTouch = true end)
-				pcall(function() part.Massless = false end)
-				pcall(function()
-					part.CustomPhysicalProperties = PhysicalProperties.new(100, 0.35, 0, 1, 1)
-				end)
-				pcall(function()
-					part.AssemblyLinearVelocity = dir * FLING.propPower
-						+ Vector3.new(0, FLING.propPower * 0.45, 0)
-				end)
-				pcall(function()
-					part.AssemblyAngularVelocity = Vector3.new(
-						(math.random() - 0.5) * FLING.spin,
-						(math.random() - 0.5) * FLING.spin,
-						(math.random() - 0.5) * FLING.spin
-					)
-				end)
-			end
-		end
-	end
-
-	-- direct hit: only touches the victim's parts when they really are ours
-	function FLING.direct(char, victimHRP)
-		local r = root()
-		for _, part in ipairs(char:GetDescendants()) do
-			if part:IsA("BasePart") and FLING.owns(part) == true then
-				-- deliberately not remembered: nothing of theirs is rewritten later
-				local dir = r and (part.Position - r.Position) or Vector3.new(0, 1, 0)
-				if dir.Magnitude < 0.1 then dir = Vector3.new(0, 1, 0) end
-				dir = dir.Unit
-				pcall(function()
-					part.AssemblyLinearVelocity = dir * FLING.impact + Vector3.new(0, FLING.impact * 0.8, 0)
-				end)
-				pcall(function()
-					part.AssemblyAngularVelocity = Vector3.new(FLING.spin, FLING.spin, FLING.spin)
-				end)
-			end
-		end
-	end
-
-	-- FLING MY BODY AT THEM: no teleporting at all. Our own character (we own it, so
-	-- the server accepts its velocity) really flies to their position and collides
-	-- with them at extreme speed, then we cut the engine and stop where we are.
-	-- Returns true on the contact frames.
-	function FLING.launchStep(victimHRP)
-		local r = root()
-		if not r or not victimHRP or not victimHRP.Parent then return false end
-		if not FLING.selfOrig then
-			local vel = Vector3.zero
-			pcall(function() vel = r.AssemblyLinearVelocity end)
-			FLING.selfOrig = { cf = r.CFrame, vel = vel }
-		end
-		local delta = victimHRP.Position - r.Position
-		local dist = delta.Magnitude
-		local dir = dist > 0.1 and (delta / dist) or (FLING.dir or Vector3.new(1, 0, 0))
-		FLING.dir = dir
-		local spin = Vector3.new(FLING.spinSpeed, FLING.spinSpeed * 0.999, -FLING.spinSpeed)
-		for _, entry in ipairs(FLING.selfParts or {}) do
-			local p = entry.part
-			if p and p.Parent then
-				pcall(function() p.CanCollide = true end)
-				pcall(function() p.CanTouch = true end)
-			end
-		end
-
-		if dist > FLING.stopDist then
-			-- fly there for real, so the collision the server resolves is a real
-			-- one instead of a teleport it can ignore
-			local speed = math.min(FLING.speed, math.max(70, dist * 10))
-			pcall(function() r.AssemblyLinearVelocity = dir * speed end)
-			pcall(function() r.AssemblyAngularVelocity = spin end)
-			return false
-		end
-
-		-- contact: extreme velocity plus spin while our body is right in theirs
-		pcall(function()
-			r.AssemblyLinearVelocity = dir * FLING.impact + Vector3.new(0, FLING.kickUp, 0)
-		end)
-		pcall(function() r.AssemblyAngularVelocity = spin end)
-		return true
-	end
-
-	-- ground under a point that is safe to stand on (lava, magma and water are not)
-	function FLING.safeFloor(pos)
-		local ok, hit = pcall(function()
-			local params = RaycastParams.new()
-			params.FilterType = Enum.RaycastFilterType.Exclude
-			local ignore = {}
-			if player.Character then ignore[#ignore + 1] = player.Character end
-			params.FilterDescendantsInstances = ignore
-			params.IgnoreWater = true
-			return workspace:Raycast(pos + Vector3.new(0, 6, 0), Vector3.new(0, -600, 0), params)
-		end)
-		if not ok or not hit then return nil end
-		local mat = hit.Material
-		if mat == Enum.Material.CrackedLava
-			or mat == Enum.Material.Water then
-			return nil
-		end
-		return hit.Position
-	end
-
-	-- last resort safe spot, e.g. the map's own spawn in a disaster game
-	function FLING.spawnSpot()
-		local ok, spawn = pcall(function()
-			return workspace:FindFirstChildWhichIsA("SpawnLocation", true)
-		end)
-		if ok and spawn and spawn:IsA("BasePart") then
-			return spawn.Position + Vector3.new(0, 4, 0)
-		end
-		return nil
-	end
-
-	-- the spot we snap back to the instant the fling ends
-	function FLING.saveHome()
-		FLING.homeCF = nil
-		local r = root()
-		local hum = humanoid()
-		if not r then return end
-		local cf = r.CFrame
-		local spin = cf - cf.Position
-		local pos = r.Position
-		local lift = 0.5
-		local mat = hum and hum.FloorMaterial or nil
-		local inHazard = mat == Enum.Material.CrackedLava or mat == Enum.Material.Water
-		local airborneByChoice = MOV.fly or (hum ~= nil and hum.Sit)
-		if FLING.save and not airborneByChoice and (mat == nil or mat == Enum.Material.Air or inHazard) then
-			-- airborne (also after physics breaks) or standing in lava/flood: come back
-			-- onto real, non-lethal ground instead of the spot we were in
-			local spot = nil
-			if SAFE.lastSafe then spot = FLING.safeFloor(SAFE.lastSafe) end
-			spot = spot or FLING.safeFloor(pos) or FLING.spawnSpot()
-			if spot then
-				pos = spot
-				lift = 3
-			end
-		end
-		FLING.homeCF = CFrame.new(pos + Vector3.new(0, lift, 0)) * spin
-	end
-
 	-- never leave duplicate wands behind (old body, backpack resets, re-executes)
 	function FLING.cleanupCopies()
 		local holders = {}
@@ -3341,174 +3047,12 @@ do
 	end
 
 	-- are we somewhere we must not stay? (void / under the map)
-	function FLING.inVoid(r)
-		if not r then return true end
-		local ok, limit = pcall(function() return workspace.FallenPartsDestroyHeight end)
-		if ok and limit and r.Position.Y < limit + 80 then return true end
-		return FLING.safeFloor(r.Position) == nil
-	end
-
-	function FLING.finish()
-		if not FLING.active and not FLING.busy then return end
-		FLING.busy = false
-		FLING.active = false
-		local body = FLING.bodyChar
-		FLING.bodyChar = nil
-		local r = body and (body:FindFirstChild("HumanoidRootPart") or body:FindFirstChild("Torso")) or nil
-		local hum = body and body:FindFirstChildOfClass("Humanoid") or nil
-		if hum then
-			-- stand back up after StrafingNoPhysics, then let the humanoid drive again
-			pcall(function() hum:SetStateEnabled(Enum.HumanoidStateType.FallingDown, true) end)
-			pcall(function() hum:ChangeState(Enum.HumanoidStateType.GettingUp) end)
-			pcall(function() hum.PlatformStand = false end)
-		end
-		local homeTarget = FLING.homeCF
-		if not homeTarget and FLING.selfOrig then homeTarget = FLING.selfOrig.cf end
-		if r then
-			-- FLING.stay: we keep the spot we landed on; only a void fall is rescued
-			local keep = FLING.stay and not FLING.inVoid(r)
-			if not keep and homeTarget then pcall(function() r.CFrame = homeTarget end) end
-			pcall(function() r.AssemblyLinearVelocity = Vector3.zero end)
-			pcall(function() r.AssemblyAngularVelocity = Vector3.zero end)
-			-- do not let anti-void drag us somewhere stale right after the snap back
-			SAFE.lastPos = r.Position
-			SAFE.saved = os.clock()
-		end
-
-		if hum then pcall(function() hum:ChangeState(Enum.HumanoidStateType.Landed) end) end
-		for _, entry in ipairs(FLING.selfParts or {}) do
-			local p = entry.part
-			if p and p.Parent then
-				if entry.collide ~= nil then pcall(function() p.CanCollide = entry.collide end) end
-				if entry.touch ~= nil then pcall(function() p.CanTouch = entry.touch end) end
-			end
-		end
-		for part, rec in pairs(FLING.undo) do
-			if typeof(part) == "Instance" and part.Parent then
-				pcall(function() part.AssemblyLinearVelocity = rec.vel or Vector3.zero end)
-				pcall(function() part.AssemblyAngularVelocity = rec.av or Vector3.zero end)
-				if rec.collide ~= nil then pcall(function() part.CanCollide = rec.collide end) end
-				if rec.touch ~= nil then pcall(function() part.CanTouch = rec.touch end) end
-				if rec.massless ~= nil then pcall(function() part.Massless = rec.massless end) end
-			end
-		end
-		FLING.undo = {}
-		FLING.selfParts = nil
-		FLING.selfOrig = nil
-		FLING.kickFrom = nil
-		FLING.homeCF = nil
-		FLING.startHealth = nil
-		FLING.active = false
-		FLING.grab(false)
-	end
-
 	-- we died while the wand was doing its thing: clean up, do not touch the new body
 	function FLING.onDeath()
-		FLING.cancelKick()
-		FLING.busy = false
 		FLING.active = false
-		FLING.bodyChar = nil
-		FLING.selfParts = nil
-		FLING.selfOrig = nil
-		FLING.homeCF = nil
-		FLING.startHealth = nil
-		FLING.undo = {}
+		FLING.flying = false
+		FLING.detach()
 		FLING.tool = nil -- the equipped copy died with the body; rebuilt on respawn
-		FLING.grab(false)
-	end
-
-	function FLING.hit(plr)
-		local usable, why = FLING.validTarget(plr)
-		if not usable then
-			showToast("🌪 " .. tostring(why), 2)
-			return
-		end
-		if FLING.busy then return end
-
-		local char = plr.Character
-		local hrp = char:FindFirstChild("HumanoidRootPart") or char:FindFirstChild("Torso")
-		local r = root()
-		if not r or not hrp then return end
-
-		-- remember the safe spot and the health we started with, so we snap back
-		-- the moment contact ends (or the moment we take any damage)
-		FLING.bodyChar = r.Parent
-		FLING.kickFrom = nil
-		-- never let a lookup error here stop the actual fling
-		pcall(function() FLING.saveHome() end)
-		local myHum = humanoid()
-		FLING.startHealth = myHum and myHum.Health or nil
-
-		FLING.busy = true
-		FLING.active = true -- pauses anti-fling / anti-void so the launch is not clamped away
-		FLING.undo = {}
-		FLING.selfOrig = nil
-		FLING.selfParts = {}
-		for _, p in ipairs(r.Parent:GetDescendants()) do
-			if p:IsA("BasePart") then
-				FLING.selfParts[#FLING.selfParts + 1] = {
-					part = p,
-					collide = p.CanCollide,
-					touch = p.CanTouch,
-				}
-			end
-		end
-
-		local aim = hrp.Position - r.Position
-		if aim.Magnitude < 1 then
-			local cam = workspace.CurrentCamera
-			aim = cam and cam.CFrame.LookVector or Vector3.new(1, 0, 0)
-		end
-		FLING.dir = aim.Unit
-
-		FLING.grab(true)
-		-- some games/executors do allow it; never relied on, never faked
-		for _, p in ipairs(char:GetDescendants()) do
-			if p:IsA("BasePart") then
-				pcall(function() p:SetNetworkOwner(player) end)
-			end
-		end
-
-		local pool = FLING.collect(hrp.Position, FLING.radius)
-		local hum = humanoid()
-		if hum then
-			pcall(function() hum.PlatformStand = true end)
-			-- free body while we fly: nothing of the humanoid fights our velocity
-			pcall(function() hum:ChangeState(Enum.HumanoidStateType.Physics) end)
-		end
-		showToast("🌪 flinging " .. tostring(plr.DisplayName) .. "…", 2)
-
-		local started = os.clock()
-		local frame = 0
-		local impacts = 0
-		local conn
-		conn = RunService.Heartbeat:Connect(function()
-			local body = FLING.bodyChar
-			local liveHum = body and body:FindFirstChildOfClass("Humanoid")
-			local dead = liveHum ~= nil and liveHum.Health <= 0
-			local respawned = player.Character ~= body
-			frame = frame + 1
-			if not FLING.active or dead or respawned
-				or frame > FLING.maxFrames or os.clock() - started > FLING.hold then
-				conn:Disconnect()
-				FLING.finish()
-				return
-			end
-			local live = char.Parent
-				and (char:FindFirstChild("HumanoidRootPart") or char:FindFirstChild("Torso"))
-			if live then
-				local contact = FLING.launchStep(live)
-				if contact then
-					FLING.storm(pool, live.Position)
-					FLING.direct(char, live)
-					impacts = impacts + 1
-					if impacts >= FLING.impactFrames then
-						conn:Disconnect()
-						FLING.finish()
-					end
-				end
-			end
-		end)
 	end
 
 	-- CLICK = TOGGLE FLING, the Infinite Yield way.
@@ -3607,6 +3151,73 @@ do
 		return bav
 	end
 
+	-- a body touched our spin: give THEM the velocity, and never ourselves.
+	-- SetNetworkOwner is the only way a client can move someone else's parts; when
+	-- the game refuses it the spin still shoves them, and the clamp below keeps us
+	-- exactly where we are instead of the old "I fly, they don't" behaviour.
+	function FLING.pushThem(plr)
+		local char = plr and plr.Character
+		local mine = root()
+		if not char or not mine then return end
+		for _, part in ipairs(char:GetDescendants()) do
+			if part:IsA("BasePart") and not part.Anchored then
+				pcall(function() part:SetNetworkOwner(player) end)
+				local delta = part.Position - mine.Position
+				local dist = delta.Magnitude
+				local dir = dist > 0.1 and (delta / dist) or Vector3.new(0, 1, 0)
+				pcall(function()
+					part.AssemblyLinearVelocity = dir * FLING.touchPower
+						+ Vector3.new(0, FLING.touchPower * 0.6, 0)
+					part.AssemblyAngularVelocity = Vector3.new(FLING.touchSpin, FLING.touchSpin, FLING.touchSpin)
+				end)
+			end
+		end
+	end
+
+	function FLING.onTouch(hit)
+		if not FLING.flying or not hit then return end
+		local plr = FLING.playerFrom(hit)
+		if not plr or plr == player then return end
+		local last = FLING.touched[plr]
+		if last and os.clock() - last < FLING.touchGap then return end
+		FLING.touched[plr] = os.clock()
+		pcall(function() FLING.pushThem(plr) end)
+	end
+
+	function FLING.attach()
+		FLING.detach()
+		local char = player.Character
+		if not char then return end
+		for _, part in ipairs(char:GetDescendants()) do
+			if part:IsA("BasePart") then
+				FLING.touch[#FLING.touch + 1] = part.Touched:Connect(function(hit)
+					FLING.onTouch(hit)
+				end)
+			end
+		end
+		FLING.hold = RunService.Heartbeat:Connect(function()
+			if not FLING.flying then return end
+			local rp = select(3, FLING.parts())
+			if not rp then return end
+			local ok, vel = pcall(function() return rp.AssemblyLinearVelocity end)
+			if ok and typeof(vel) == "Vector3" and vel.Magnitude > FLING.holdSpeed then
+				pcall(function() rp.AssemblyLinearVelocity = vel.Unit * FLING.holdSpeed end)
+			end
+		end)
+	end
+
+	function FLING.detach()
+		for _, c in ipairs(FLING.touch) do
+			pcall(function() c:Disconnect() end)
+		end
+		FLING.touch = {}
+		FLING.touched = {}
+		if FLING.hold then
+			pcall(function() FLING.hold:Disconnect() end)
+			FLING.hold = nil
+		end
+	end
+
 	function FLING.start()
 		if FLING.flying then return end
 		local char, hum, rp = FLING.parts()
@@ -3643,6 +3254,7 @@ do
 			track.Priority = Enum.AnimationPriority.Action
 			track:Play(0.1)
 		end)
+		FLING.attach()
 		WANDLOG.info("fling ON | density", FLING.density, "| spin", FLING.spinVel,
 			"rad/s | parts dressed", parts)
 		FLING.pulse = task.spawn(function()
@@ -3676,6 +3288,7 @@ do
 		local had = FLING.flying or FLING.bav ~= nil or next(FLING.orig) ~= nil
 		FLING.flying = false
 		FLING.active = false
+		FLING.detach()
 		if FLING.bav then
 			WANDLOG.try("destroy spin", function() FLING.bav:Destroy() end)
 			FLING.bav = nil
@@ -3711,10 +3324,6 @@ do
 			showToast("🦵 fling OFF", 2)
 		end
 	end
-
-	-- the old names still exist so nothing else in the script breaks
-	function FLING.cancelKick() FLING.stop("cancelled") end
-	FLING.finishFling = FLING.stop
 
 	function FLING.click()
 		if not FLING.on then
@@ -3841,8 +3450,7 @@ do
 			FLING.build()
 			showToast("🌪 Fling Wand added — equip it, click once for fling on, click again for off", 4)
 		else
-			pcall(FLING.cancelKick)
-			FLING.finish()
+			pcall(FLING.stop)
 			if FLING.tool then
 				pcall(function() FLING.tool:Destroy() end)
 			end
