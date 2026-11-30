@@ -14,6 +14,15 @@ local COL = {
 	MUTED = Color3.fromRGB(140, 130, 160),
 	RED = Color3.fromRGB(160, 50, 60)
 }
+-- The tornado and Float Me code below is the original (Mine.txt) code unchanged,
+-- so it uses the original names and colours. Declared here exactly as they were.
+local tornadoEnabled = false
+local floatAroundMe = false
+local tornadoRadius = 300 -- funnel radius in studs (Waypoint page > Radius)
+local tornadoHeight = 120 -- funnel height in studs
+local tornadoRotSpeed = 1000 -- spin speed: studs travelled per second around the funnel
+local tornadoAttract = 2200 -- max studs/sec a part moves while it is being pulled in
+PURPLE, PANEL, TEXT, OFF, ON, MUTED, RED = COL.PURPLE, COL.PANEL, COL.TEXT, COL.OFF, COL.ON, COL.MUTED, COL.RED
 
 -- Real wand meshes from Roblox's own gear (public assets, each one downloaded and
 -- checked before being put here), so the two wands look like actual wands in the
@@ -1603,10 +1612,10 @@ local function refreshWpStatus()
 end
 
 local function refreshTornadoBtns()
-	tornadoBtn.Text = TOR.enabled and "Tornado: ON" or "Tornado: OFF"
-	tornadoBtn.BackgroundColor3 = TOR.enabled and COL.ON or COL.OFF
-	floatBtn.Text = TOR.float and "Float Me: ON" or "Float Me: OFF"
-	floatBtn.BackgroundColor3 = TOR.float and COL.ON or COL.OFF
+	tornadoBtn.Text = tornadoEnabled and "Tornado: ON" or "Tornado: OFF"
+	tornadoBtn.BackgroundColor3 = tornadoEnabled and COL.ON or COL.OFF
+	floatBtn.Text = floatAroundMe and "Float Me: ON" or "Float Me: OFF"
+	floatBtn.BackgroundColor3 = floatAroundMe and COL.ON or COL.OFF
 end
 
 setWpBtn.MouseButton1Click:Connect(function()
@@ -1626,10 +1635,10 @@ end)
 radiusBox.FocusLost:Connect(function()
 	local n = tonumber(radiusBox.Text)
 	if n and n > 0 then
-		TOR.radius = math.clamp(n, 10, 2000)
-		radiusBox.Text = tostring(TOR.radius)
+		tornadoRadius = math.clamp(n, 10, 2000)
+		radiusBox.Text = tostring(tornadoRadius)
 	else
-		radiusBox.Text = tostring(TOR.radius)
+		radiusBox.Text = tostring(tornadoRadius)
 	end
 end)
 
@@ -2251,7 +2260,10 @@ makeDraggable(pHeader, plrPanel)
 
 local TORN = {}
 
-
+-- True when the part is (or is welded into) a character: the avatar's own
+-- body, an accessory, a held tool, or any prop welded onto one. Driving such
+-- a part drags the player around with it, so every claim/drive path checks
+-- this first.
 TORN.AssemblyInCharacter = function(part, char)
 	local ok, rootPart = pcall(function() return part.AssemblyRootPart end)
 	if not ok or typeof(rootPart) ~= "Instance" then rootPart = part end
@@ -2268,7 +2280,12 @@ TORN.AssemblyInCharacter = function(part, char)
 	return false
 end
 
-
+-- Map-wide reach comes from the simulation radius alone. player.ReplicationFocus
+-- is never pointed away from the character any more: that takes the avatar out
+-- of the region this client is allowed to simulate, and the client/server fight
+-- over it is what flung the character upwards and moved it on its own. The
+-- radius is restored when the tornado stops, so the client goes back to normal
+-- physics instead of simulating the whole map forever.
 TORN.savedRange = nil
 TORN.applyRange = function(on)
 	if on then
@@ -2289,11 +2306,8 @@ TORN.applyRange = function(on)
 end
 
 TORN.version = 4
--- Network has to be a real reference from the first run, not a global that only
--- existed after an earlier execution: on a fresh run it used to be nil here and
--- every line below it died (that is the "script does nothing, no errors" bug)
-Network = getgenv().Network -- global on purpose: the chunk is at the 200-local limit
-if not Network or Network.Version ~= TORN.version then
+Network = getgenv().Network -- the original forgot this: without it the line below dies
+if not getgenv().Network or getgenv().Network.Version ~= TORN.version then
 	if getgenv().Network and getgenv().Network.Conn then
 		pcall(function() getgenv().Network.Conn:Disconnect() end)
 	end
@@ -2304,13 +2318,13 @@ if not Network or Network.Version ~= TORN.version then
 		Velocity = Vector3.zero,
 		Conn = nil,
 	}
-	Network = getgenv().Network
+	Network = getgenv().Network -- the original was missing this line too
 	Network.BaseParts = Network.Parts
 	Network.Orig = Network.Orig or {}
-	
-	
-	
-	
+	-- Every part we touch for the tornado becomes non-solid and non-touchable,
+	-- which is what stops the funnel from body-blocking or touch-damaging other
+	-- players. The original flags are remembered here and put back on stop, so
+	-- turning the tornado off never leaves the map see-through.
 	Network.RetainPart = function(part)
 		if typeof(part) == "Instance" and part:IsA("BasePart") and part:IsDescendantOf(workspace) then
 			if not Network.Orig[part] then
@@ -2323,19 +2337,23 @@ if not Network or Network.Version ~= TORN.version then
 		end
 	end
 	local function keepOwnership()
-		if not TOR.enabled then return end
+		if not tornadoEnabled then return end
+		-- a velocity we set stays set, so 10 Hz is enough and 60 Hz was pure cost
+		local nowKeep = os.clock()
+		if TORN.lastKeep and nowKeep - TORN.lastKeep < 0.1 then return end
+		TORN.lastKeep = nowKeep
 		TORN.applyRange(true)
 		local char = player.Character
 		for part in pairs(Network.Parts) do
 			if not part or not part.Parent or not part:IsDescendantOf(workspace) then
 				Network.Parts[part] = nil
 			elseif TORN.AssemblyInCharacter(part, char) then
-				
+				-- welded into an avatar: never hold it still for them
 				Network.Parts[part] = nil
 			elseif not claimedParts[part] then
-				
-				
-				
+				-- Parts the tornado is not driving are held still with a zero
+				-- velocity. The old constant drift velocity is what made them
+				-- sail off into the distance on their own.
 				pcall(function() part.AssemblyLinearVelocity = Network.Velocity end)
 			end
 		end
@@ -2343,22 +2361,28 @@ if not Network or Network.Version ~= TORN.version then
 	Network.Conn = RunService.Heartbeat:Connect(keepOwnership)
 end
 
-
-TORN.claimInterval = 0.75 
-TORN.ownerCheck = 0.5 
-TORN.grace = 2.0 
+-- ============================================================
+-- TORNADO SYSTEM
+-- ============================================================
+TORN.claimInterval = 0.3 -- seconds between full map re-scans (new parts get picked up)
+TORN.updateRate = 0.08 -- how often each captured part gets a new velocity (12.5/s, not 60/s)
+TORN.maxParts = 400 -- hard cap on parts the funnel drives, so a huge map cannot kill the frame
+TORN.ownerCheck = 0.5 -- how often each part re-checks its network owner
+TORN.grace = 2.0 -- seconds a part may stay server-owned before we drive it anyway
 
 TORN.stats = { found = 0, grabbed = 0, waiting = 0 }
 
-
+-- small custom notification (no layout changes to the existing panel).
+-- Auto-sized and wrapped: errors used to spill out of the fixed 340x30 strip
+-- and hang over the left edge, which is what made the pill look broken.
 TORN.toast = Instance.new("TextLabel")
 TORN.toast.AnchorPoint = Vector2.new(0.5, 0)
 TORN.toast.Position = UDim2.new(0.5, 0, 0, 78)
 TORN.toast.Size = UDim2.fromOffset(0, 0)
 TORN.toast.AutomaticSize = Enum.AutomaticSize.XY
-TORN.toast.BackgroundColor3 = COL.PANEL
+TORN.toast.BackgroundColor3 = PANEL
 TORN.toast.BackgroundTransparency = 0.05
-TORN.toast.TextColor3 = COL.TEXT
+TORN.toast.TextColor3 = TEXT
 TORN.toast.TextSize = 12
 TORN.toast.TextWrapped = true
 TORN.toast.TextXAlignment = Enum.TextXAlignment.Center
@@ -2370,7 +2394,7 @@ TORN.toast.ZIndex = 60
 TORN.toast.Parent = gui
 TORN.toast.Font = Enum.Font.GothamBold
 Instance.new("UICorner", TORN.toast).CornerRadius = UDim.new(0, 8)
-Instance.new("UIStroke", TORN.toast).Color = COL.PURPLE
+Instance.new("UIStroke", TORN.toast).Color = PURPLE
 TORN.toastPad = Instance.new("UIPadding", TORN.toast)
 TORN.toastPad.PaddingLeft = UDim.new(0, 14)
 TORN.toastPad.PaddingRight = UDim.new(0, 14)
@@ -2416,14 +2440,15 @@ local function isClaimable(part)
 	if not par then return false end
 	if par:FindFirstChildOfClass("Humanoid") or par:FindFirstChild("Head") then return false end
 	if isCharacterPart(part) then return false end
-	
-	
+	-- anything welded into a character (accessory, tool, held prop) must never
+	-- be driven: moving it moves the avatar with it
 	if TORN.AssemblyInCharacter(part, player.Character) then return false end
 	if part:FindFirstAncestorOfClass("Tool") or part:FindFirstAncestorOfClass("Accessory") then return false end
 	return true
 end
 
-
+-- true / false when the owner is known, nil when the executor will not tell
+-- us (then the part is driven anyway, otherwise nothing would ever move).
 local function networkOwnerIsUs(part)
 	local ok, owner = pcall(function() return part:GetNetworkOwner() end)
 	if not ok then return nil end
@@ -2433,8 +2458,8 @@ end
 
 local function makePartState(part)
 	return {
-		ring = 0.4 + math.random() * 0.6, 
-		h = math.random(), 
+		ring = 0.4 + math.random() * 0.6, -- where on the funnel it rides
+		h = math.random(), -- 0 = bottom of the funnel, 1 = top
 		angle = math.random() * math.pi * 2,
 		owned = false,
 		blocked = false,
@@ -2449,9 +2474,9 @@ local function makePartState(part)
 end
 
 local function claimPart(part)
-	if RIDE.part and part == RIDE.part then return end 
+	if RIDE.part and part == RIDE.part then return end -- the platform is not tornado food
+	if claimedParts[part] then return end -- hash lookup first: skips every reflection call below
 	if not isClaimable(part) then return end
-	if claimedParts[part] then return end
 	for _, x in ipairs(part:GetChildren()) do
 		if x:IsA("BodyAngularVelocity") or x:IsA("BodyForce") or x:IsA("BodyGyro")
 			or x:IsA("BodyPosition") or x:IsA("BodyThrust") or x:IsA("BodyVelocity")
@@ -2473,18 +2498,24 @@ end
 
 local function scanAndClaim()
 	local found = 0
+	local held = 0
+	for _ in pairs(claimedParts) do held = held + 1 end
 	for _, inst in ipairs(workspace:GetDescendants()) do
 		if inst:IsA("BasePart") and not inst.Anchored then
 			found = found + 1
-			claimPart(inst)
+			-- already ours: no ownership/character checks, no re-claim
+			if not claimedParts[inst] and (TORN.maxParts <= 0 or held < TORN.maxParts) then
+				claimPart(inst)
+				held = held + 1
+			end
 		end
 	end
 	TORN.stats.found = found
 end
 
 local function getTornadoCenter()
-	
-	
+	-- Float Me is its own thing now (one part under the feet); the tornado is
+	-- driven by the waypoint alone, never by the player's position.
 	if waypointSet and waypointPos then
 		return waypointPos
 	end
@@ -2497,10 +2528,10 @@ local function updateStatsLabel()
 	local w = TORN.stats.waiting
 	if w > 0 then
 		wpHint.Text = string.format("🌪 %d parts spinning · %d waiting for ownership", g, w)
-		wpHint.TextColor3 = COL.MUTED
+		wpHint.TextColor3 = MUTED
 	else
-		wpHint.Text = string.format("🌪 %d parts spinning · %d studs/s", g, math.floor(TOR.rot))
-		wpHint.TextColor3 = COL.ON
+		wpHint.Text = string.format("🌪 %d parts spinning · %d studs/s", g, math.floor(tornadoRotSpeed))
+		wpHint.TextColor3 = ON
 	end
 end
 
@@ -2509,22 +2540,22 @@ local function stepTornado(dt)
 	if not center then return end
 	dt = math.clamp(dt, 1 / 240, 1 / 15)
 
-	local baseR = math.max(TOR.radius, 8)
-	local height = math.max(TOR.height, 10)
-	local spin = math.max(TOR.rot, 0) 
-	local pull = math.max(TOR.attract, 1) 
+	local baseR = math.max(tornadoRadius, 8)
+	local height = math.max(tornadoHeight, 10)
+	local spin = math.max(tornadoRotSpeed, 0) -- studs per second along the ring
+	local pull = math.max(tornadoAttract, 1) -- studs per second while closing in
 
 	local grabbed, waiting, found = 0, 0, 0
 	local now = os.clock()
 
 	for part, st in pairs(claimedParts) do
 		if RIDE.part and part == RIDE.part then
-			
+			-- Float Me is standing on this one: it must stay completely still
 			claimedParts[part] = nil
 		elseif not part or not part.Parent or part.Anchored or not part:IsDescendantOf(workspace) then
 			claimedParts[part] = nil
 		elseif TORN.AssemblyInCharacter(part, player.Character) then
-			
+			-- got welded onto an avatar after being claimed: release it at once
 			claimedParts[part] = nil
 		else
 			found = found + 1
@@ -2533,8 +2564,8 @@ local function stepTornado(dt)
 				st.ownerCheck = now
 				local mine = networkOwnerIsUs(part)
 				if mine == false then
-					
-					
+					-- another player is simulating it: touching it would only
+					-- rubber-band, so leave it be and report it as waiting
 					st.owned = false
 					st.blocked = true
 				else
@@ -2551,33 +2582,41 @@ local function stepTornado(dt)
 				end
 			else
 				grabbed = grabbed + 1
-				local pos = part.Position
-
-				
-				local ringR = math.max(baseR * (1 - 0.72 * st.h) * st.ring, 5)
-				local omega = spin / ringR 
-				local angle = st.angle + omega * dt
-				st.angle = angle
-
-				local target = Vector3.new(
-					center.X + math.cos(angle) * ringR,
-					center.Y + height * (0.1 + 0.9 * st.h),
-					center.Z + math.sin(angle) * ringR
-				)
-
-				local delta = target - pos
-				local dist = delta.Magnitude
-				local maxStep = pull * dt
-				if dist > 1e-4 then
-					
-					
-					if dist > maxStep then delta = delta.Unit * maxStep end
-					part.AssemblyLinearVelocity = delta / dt
-				else
-					part.AssemblyLinearVelocity = Vector3.zero
+				-- A velocity keeps acting until it is changed, so re-sending it every
+				-- frame was pure cost. Each part gets a new one every TORN.updateRate
+				-- seconds (~12/s) and holds its place on the ring in between. The angle
+				-- is advanced by the real elapsed time, so the ring speed is unchanged.
+				if not st.lastSet then st.lastSet = now end
+				local since = now - st.lastSet
+				if since >= TORN.updateRate then
+					if since > 0.25 then since = 0.25 end -- never launch a part after a stall
+					st.lastSet = now
+					local pos = part.Position
+					-- funnel: wide at the bottom, narrow at the top
+					local ringR = math.max(baseR * (1 - 0.72 * st.h) * st.ring, 5)
+					local omega = spin / ringR -- rad/s so the linear speed stays constant
+					st.angle = st.angle + omega * since
+					local angle = st.angle
+					local target = Vector3.new(
+						center.X + math.cos(angle) * ringR,
+						center.Y + height * (0.1 + 0.9 * st.h),
+						center.Z + math.sin(angle) * ringR
+					)
+					local delta = target - pos
+					local dist = delta.Magnitude
+					local maxStep = pull * since
+					if dist > 1e-4 then
+						-- never move further than `maxStep`: that is what stops parts
+						-- overshooting and flying off
+						if dist > maxStep then delta = delta.Unit * maxStep end
+						part.AssemblyLinearVelocity = delta / since
+					else
+						part.AssemblyLinearVelocity = Vector3.zero
+					end
+					-- only write these when they are actually on (claimPart set them)
+					if part.CanCollide then part.CanCollide = false end
+					if part.CanTouch then pcall(function() part.CanTouch = false end) end
 				end
-				part.CanCollide = false
-				pcall(function() part.CanTouch = false end)
 			end
 		end
 	end
@@ -2594,7 +2633,7 @@ local function stepTornado(dt)
 end
 
 local function startTornado()
-	if TOR.enabled then return end
+	if tornadoEnabled then return end
 	if not waypointSet or not waypointPos then
 		local r = root()
 		if r then
@@ -2605,17 +2644,17 @@ local function startTornado()
 	end
 	if not getTornadoCenter() then
 		wpStatus.Text = "Set a waypoint first"
-		wpStatus.TextColor3 = COL.RED
+		wpStatus.TextColor3 = RED
 		return
 	end
 
-	TOR.enabled = true
+	tornadoEnabled = true
 	refreshTornadoBtns()
 	pcall(scanAndClaim)
 	showToast(string.format("🌪 Tornado ON — %d parts found, claiming map-wide…", TORN.stats.found), 3)
 
 	task.spawn(function()
-		while TOR.enabled do
+		while tornadoEnabled do
 			pcall(scanAndClaim)
 			task.wait(TORN.claimInterval)
 		end
@@ -2623,9 +2662,9 @@ local function startTornado()
 
 	if TORN.addConn then pcall(function() TORN.addConn:Disconnect() end) end
 	TORN.addConn = workspace.DescendantAdded:Connect(function(inst)
-		if TOR.enabled and inst:IsA("BasePart") then
+		if tornadoEnabled and inst:IsA("BasePart") then
 			task.defer(function()
-				if TOR.enabled then claimPart(inst) end
+				if tornadoEnabled then claimPart(inst) end
 			end)
 		end
 	end)
@@ -2634,7 +2673,7 @@ local function startTornado()
 	local toastAccum = 0
 	if tornadoConn then pcall(function() tornadoConn:Disconnect() end) end
 	tornadoConn = RunService.Heartbeat:Connect(function()
-		if not TOR.enabled then return end
+		if not tornadoEnabled then return end
 		local now = os.clock()
 		local dt = now - last
 		last = now
@@ -2648,7 +2687,7 @@ local function startTornado()
 end
 
 local function stopTornado()
-	TOR.enabled = false
+	tornadoEnabled = false
 	if tornadoConn then
 		tornadoConn:Disconnect()
 		tornadoConn = nil
@@ -2682,34 +2721,51 @@ local function stopTornado()
 			end
 		end
 	end
-	
-	
-	if not TOR.float then TORN.applyRange(false) end
+	-- Float Me may still be riding a part and needs the wider range; it puts the
+	-- range back itself when it is switched off.
+	if not floatAroundMe then TORN.applyRange(false) end
 	pcall(function() player.ReplicationFocus = nil end)
-	wpHint.Text = "Tornado = WP centre. Float Me = stand on a part. Fling Wand = click: fling on, click again: fling off."
-	wpHint.TextColor3 = COL.MUTED
+	wpHint.Text = "Tornado = WP centre. Float Me = wand: click any part to stand on it."
+	wpHint.TextColor3 = MUTED
 	showToast(string.format("🌪 Tornado off — %d parts released", TORN.stats.grabbed), 2.5)
 	refreshTornadoBtns()
 end
 
 tornadoBtn.MouseButton1Click:Connect(function()
-	if TOR.enabled then
+	if tornadoEnabled then
 		stopTornado()
 	else
 		startTornado()
 	end
 end)
 
-
-RIDE.maxSpeed = 400 
-RIDE.lift = 2 
+-- ============================================================
+-- FLOAT ME: the wand that stands you on the part you click
+-- ============================================================
+-- Turning Float Me on drops a Part Wand into the backpack. Equip it, click a
+-- part, and that part goes under your feet: centred on your character, its top
+-- face at the bottom of your feet, following you when you walk, jump or fly.
+--
+-- It grabs whatever you aim at (no ownership check - the ownership API is
+-- server-only and cannot be read from a client anyway). Only body parts, tools,
+-- accessories and character-welded props are refused.
+--
+-- The follow is physics, not a per-frame teleport: AssemblyLinearVelocity, so
+-- the part stays a normal solid unanchored part other players can stand on and
+-- be carried by. Angular velocity is pinned to zero so it never spins, and the
+-- gravity acting on it is cancelled every frame so it never falls.
+--
+-- Everything lives on the RIDE table declared at the top of the file instead of
+-- new locals: this chunk is already at Luau's per-function local limit.
+RIDE.maxSpeed = 400 -- studs/s cap while it runs down your feet
+RIDE.lift = 2 -- studs the top of the platform sits below the feet
 
 function RIDE.touchFlag(part)
 	local ok, t = pcall(function() return part.CanTouch end)
 	return ok and t or nil
 end
 
-
+-- vertical half extent of the part with the rotation frozen at pick time
 function RIDE.halfHeight(part)
 	local cf = part.CFrame
 	local ax = math.abs(cf:VectorToWorldSpace(Vector3.new(1, 0, 0)).Y) * part.Size.X * 0.5
@@ -2718,7 +2774,9 @@ function RIDE.halfHeight(part)
 	return ax + ay + az
 end
 
-
+-- lowest point of the character itself. The equipped wand (and any accessory)
+-- is skipped: a 2 stud handle hanging off the hand would otherwise drag the
+-- "feet" height down and leave the platform floating below the character.
 function RIDE.feetY(char, r)
 	local lowest = nil
 	for _, p in ipairs(char:GetDescendants()) do
@@ -2737,7 +2795,6 @@ function RIDE.release(restore)
 	local part, orig = RIDE.part, RIDE.orig
 	RIDE.part, RIDE.rot, RIDE.halfY, RIDE.orig = nil, nil, 0, nil
 	RIDE.attached = false
-	RIDE.claimAt = nil
 	if part and part.Parent then
 		pcall(function()
 			part.AssemblyLinearVelocity = Vector3.zero
@@ -2752,7 +2809,7 @@ function RIDE.release(restore)
 end
 
 function RIDE.validPart(part)
-	
+	-- Match tornado isClaimable. Skip CanSetNetworkOwnership (false positives).
 	if not part or not part:IsA("BasePart") then return false, "point the wand at a part, then click" end
 	if not part:IsDescendantOf(workspace) then return false, "that part is not in the workspace" end
 	if part.Name == "HumanoidRootPart" or part.Name == "Handle" then return false, "that is a character/tool part" end
@@ -2796,15 +2853,15 @@ function RIDE.aim()
 end
 
 function RIDE.pick()
-	if not TOR.float then return end
+	if not floatAroundMe then return end
 	local part = RIDE.aim()
 	local usable, why = RIDE.validPart(part)
 	if not usable then
 		showToast("🪄 " .. tostring(why or "point the wand at a part, then click"), 2.5)
 		return
 	end
-	
-	
+	-- try to take ownership like tornado, but do NOT abort if the API fails —
+	-- many unanchored map parts still move when you CFrame them locally
 	pcall(function()
 		if typeof(part.SetNetworkOwner) == "function" then
 			part:SetNetworkOwner(player)
@@ -2832,30 +2889,14 @@ function RIDE.step(dt)
 		RIDE.part, RIDE.rot, RIDE.halfY, RIDE.orig = nil, nil, 0, nil
 		RIDE.attached = false
 		wpStatus.Text = "The part you were on is gone"
-		wpStatus.TextColor3 = COL.MUTED
+		wpStatus.TextColor3 = MUTED
 		return
 	end
-	
+	-- a prop welded onto an avatar drags that avatar: never drive those
 	if TORN.AssemblyInCharacter(part, char) then return end
 
-	-- parts get handed back to their old owner / the server all the time, which is
-	-- why the part used to slide out from under you. Keep re-claiming it and keep
-	-- it unanchored so the velocity loop below is always actually applied.
-	local now = os.clock()
-	if not RIDE.claimAt or now - RIDE.claimAt > 0.25 then
-		RIDE.claimAt = now
-		pcall(function() part.Anchored = false end)
-		pcall(function() part.CanCollide = true end)
-		if typeof(part.SetNetworkOwner) == "function" then
-			pcall(function() part:SetNetworkOwner(player) end)
-		end
-		if Network and Network.RetainPart then
-			pcall(function() Network.RetainPart(part) end)
-		end
-	end
-
 	if not RIDE.attached then
-		
+		-- place it under the feet once, then let physics keep it there
 		RIDE.attached = true
 		RIDE.rot = part.CFrame - part.CFrame.Position
 		RIDE.halfY = RIDE.halfHeight(part)
@@ -2865,7 +2906,7 @@ function RIDE.step(dt)
 		pcall(function() part.CFrame = CFrame.new(pos) * RIDE.rot end)
 		pcall(function() part.AssemblyLinearVelocity = Vector3.zero end)
 		wpStatus.Text = "Standing on: " .. part.Name
-		wpStatus.TextColor3 = COL.ON
+		wpStatus.TextColor3 = ON
 		return
 	end
 
@@ -2874,7 +2915,7 @@ function RIDE.step(dt)
 	local delta = pos - part.Position
 	local stepTime = math.clamp(dt or (1 / 60), 1 / 240, 1 / 15)
 	if delta.Magnitude > 30 then
-		
+		-- too far behind to run it down: grab it back once, then physics again
 		pcall(function() part.CFrame = CFrame.new(pos) * RIDE.rot end)
 		part.AssemblyLinearVelocity = Vector3.zero
 	else
@@ -2882,12 +2923,12 @@ function RIDE.step(dt)
 		if vel.Magnitude > RIDE.maxSpeed then vel = vel.Unit * RIDE.maxSpeed end
 		part.AssemblyLinearVelocity = vel
 	end
-	
+	-- no spin, ever: the part keeps its rotation and stays flat under you
 	pcall(function() part.AssemblyAngularVelocity = Vector3.zero end)
 end
 
 function RIDE.buildTool()
-	if not TOR.float then return end
+	if not floatAroundMe then return end
 	if RIDE.tool and RIDE.tool.Parent then return end
 	local backpack = player:FindFirstChildOfClass("Backpack")
 	if not backpack then return end
@@ -2905,7 +2946,7 @@ function RIDE.buildTool()
 	handle.Parent = tool
 	dressWand(tool, handle, WAND_LOOKS.float)
 	local light = Instance.new("PointLight")
-	light.Color = COL.PURPLE
+	light.Color = PURPLE
 	light.Brightness = 2
 	light.Range = 10
 	light.Parent = handle
@@ -2915,10 +2956,10 @@ function RIDE.buildTool()
 end
 
 function RIDE.setFloat(on)
-	if TOR.float == on then return end
-	TOR.float = on
+	if floatAroundMe == on then return end
+	floatAroundMe = on
 	if on then
-		if not TOR.enabled and not TORN.savedRange then TORN.applyRange(true) end
+		if not tornadoEnabled and not TORN.savedRange then TORN.applyRange(true) end
 		RIDE.buildTool()
 		showToast("🪄 Float Me Wand added — equip it and click a part", 4)
 	else
@@ -2927,28 +2968,28 @@ function RIDE.setFloat(on)
 			pcall(function() RIDE.tool:Destroy() end)
 			RIDE.tool = nil
 		end
-		if not TOR.enabled then TORN.applyRange(false) end
+		if not tornadoEnabled then TORN.applyRange(false) end
 		refreshWpStatus()
 		showToast("Float Me off — part released", 2.5)
 	end
 	refreshTornadoBtns()
 end
 
-floatBtn.MouseButton1Click:Connect(function() RIDE.setFloat(not TOR.float) end)
+floatBtn.MouseButton1Click:Connect(function() RIDE.setFloat(not floatAroundMe) end)
 
-
+-- one driver for the whole session: it only does work while Float Me is on
 RunService.Heartbeat:Connect(function()
 	local now = os.clock()
 	local dt = now - (RIDE.last or now)
 	RIDE.last = now
-	if not TOR.float then return end
-	if not TOR.enabled and not TORN.savedRange then TORN.applyRange(true) end
+	if not floatAroundMe then return end
+	if not tornadoEnabled and not TORN.savedRange then TORN.applyRange(true) end
 	RIDE.step(dt)
 end)
 
 player.CharacterAdded:Connect(function()
 	task.delay(1, function()
-		if TOR.float then RIDE.buildTool() end
+		if floatAroundMe then RIDE.buildTool() end
 	end)
 end)
 
@@ -5968,26 +6009,28 @@ refreshUiToggles()
 refreshTornadoBtns()
 ;(function()
 -- ███ WATER: FIXED SURFACE 35 · NO WATER DAMAGE · SOLID FLOOR ███
--- No detection, no scanning, no logging. The water surface is 35.
--- An invisible anchored plate sits at 35 so you always have ground, and if you
--- ever drop below it you are put back on top of it with full health - which is
--- what stops the game's server-side "-7 health per tick" drowning.
+-- Natural Disaster Survival only (place 189707). In any other game this module
+-- returns immediately: no plate, no health edits.
+-- The water surface is 35. An invisible anchored plate sits at 35 so you always
+-- have ground, and if you ever drop below it you are put back on top of it with
+-- full health - that is what stops the game's server-side "-7 health per tick"
+-- drowning.
+--
+-- NOTHING in the map is anchored here any more. The old version anchored every
+-- part of the island, and that is exactly what stopped the tornado (it releases
+-- anchored parts) and made the Float Me wand answer "unclaimable (anchored)" on
+-- every map part. Only the secret floor plate is anchored.
 if not (workspace and player and RunService and Enum) then return end
 
-	-- Natural Disaster Survival only (place 189707). In any other game this whole
-	-- module returns immediately: no floor plate, no anchoring, no health edits.
 	local NDS_PLACE = 189707
 	local okPlace, placeId = pcall(function() return game.PlaceId end)
 	if not (okPlace and placeId == NDS_PLACE) then return end
 
 	local LEVEL = 35              -- water surface. change this one number to move it.
 	local PAD_SIZE = 1400
-	local ISLAND_MODELS = { "Structure", "Island", "Map", "MapParts" }
 	local DAMAGE_SCRIPTS = { FallDamageScript = true, CharacterScript = true }
 
 	local plate = nil
-	local islandParts = {}
-	local lastScan = 0
 
 	local function makePlate()
 		if plate and plate.Parent then return plate end
@@ -6004,29 +6047,6 @@ if not (workspace and player and RunService and Enum) then return end
 		part.Parent = workspace
 		plate = part
 		return part
-	end
-
-	local function solidifyIsland()
-		for _, name in ipairs(ISLAND_MODELS) do
-			local model = workspace:FindFirstChild(name)
-			if model then
-				for _, inst in ipairs(model:GetDescendants()) do
-					if inst:IsA("BasePart") then islandParts[inst] = true end
-				end
-			end
-		end
-	end
-
-	local function holdIsland()
-		for part in pairs(islandParts) do
-			if part.Parent then
-				if not part.Anchored then
-					pcall(function() part.Anchored = true end)
-				end
-			else
-				islandParts[part] = nil
-			end
-		end
 	end
 
 	local function killDamageScripts(char)
@@ -6086,13 +6106,7 @@ if not (workspace and player and RunService and Enum) then return end
 	task.spawn(function()
 		while true do
 			pcall(function()
-				local now = os.clock()
-				if now - lastScan > 3 then
-					lastScan = now
-					solidifyIsland()
-				end
 				makePlate()
-				holdIsland()
 				holdCharacter()
 			end)
 			task.wait(0.1)
