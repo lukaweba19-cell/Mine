@@ -3,6 +3,169 @@ local UIS = game:GetService("UserInputService")
 local RunService = game:GetService("RunService")
 
 local player = Players.LocalPlayer
+
+-- ███ ACCESS LIST ███
+-- Only the Roblox usernames written here may run this script. Everyone else is
+-- kicked out of the game with the message below, before a single feature of the
+-- hub is created. Matching ignores upper/lower case, so "Bob" and "bob" are the
+-- same person. Add one name per line, spelled exactly as it is in the profile.
+-- Roblox usernames cannot be faked (a DisplayName can), so this is a real gate.
+do
+	-- Everyone allowed to run this script, one username per line. Anyone whose
+	-- Player.Name is not one of these is kicked.
+	local ALLOWED_USERS = {
+		"defaultpig4",
+		"igetbannedfornocheat",
+		"testingfreebugs",
+		"auri",
+	}
+
+	local KICK_REASON = "You Don't Have Permission To Run This Script. Stop Using It"
+
+	-- LocalPlayer can still be nil for a moment right after joining, so wait for it
+	local me = player
+	for _ = 1, 100 do
+		if me then break end
+		task.wait(0.1)
+		me = Players.LocalPlayer
+	end
+
+	local allowed = false
+	if me then
+		local want = string.lower(tostring(me.Name))
+		for _, entry in ipairs(ALLOWED_USERS) do
+			if string.lower(tostring(entry)) == want then
+				allowed = true
+				break
+			end
+		end
+	end
+
+	if not allowed then
+		-- Roblox draws its own disconnect modal and it cannot be restyled, so
+		-- this shows a themed screen in the hub's own colours first and kicks
+		-- a few seconds later, the way a game's own "kicked" screen would.
+		local screen, countLabel
+		pcall(function()
+			local pg = me and me:WaitForChild("PlayerGui", 5)
+			if not pg then return end
+
+			local gui = Instance.new("ScreenGui")
+			gui.Name = "WandAccessDenied"
+			gui.IgnoreGuiInset = true
+			gui.ResetOnSpawn = false
+			gui.DisplayOrder = 2147483647
+			gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+
+			local bg = Instance.new("Frame")
+			bg.Size = UDim2.fromScale(1, 1)
+			bg.BackgroundColor3 = Color3.fromRGB(12, 10, 18)
+			bg.BorderSizePixel = 0
+			bg.Parent = gui
+
+			local card = Instance.new("Frame")
+			card.AnchorPoint = Vector2.new(0.5, 0.5)
+			card.Position = UDim2.fromScale(0.5, 0.5)
+			card.Size = UDim2.fromOffset(560, 240)
+			card.BackgroundColor3 = Color3.fromRGB(22, 18, 32)
+			card.BorderSizePixel = 0
+			card.Parent = bg
+
+			local corner = Instance.new("UICorner")
+			corner.CornerRadius = UDim.new(0, 16)
+			corner.Parent = card
+
+			local stroke = Instance.new("UIStroke")
+			stroke.Color = Color3.fromRGB(140, 60, 255)
+			stroke.Thickness = 2
+			stroke.Transparency = 0.1
+			stroke.Parent = card
+
+			local title = Instance.new("TextLabel")
+			title.Position = UDim2.fromOffset(24, 22)
+			title.Size = UDim2.new(1, -48, 0, 40)
+			title.BackgroundTransparency = 1
+			title.Font = Enum.Font.GothamBlack
+			title.Text = "ACCESS DENIED"
+			title.TextSize = 34
+			title.TextColor3 = Color3.fromRGB(255, 70, 85)
+			title.TextXAlignment = Enum.TextXAlignment.Left
+			title.Parent = card
+
+			local msg = Instance.new("TextLabel")
+			msg.Position = UDim2.fromOffset(24, 70)
+			msg.Size = UDim2.new(1, -48, 0, 70)
+			msg.BackgroundTransparency = 1
+			msg.Font = Enum.Font.GothamMedium
+			msg.Text = KICK_REASON
+			msg.TextSize = 18
+			msg.TextWrapped = true
+			msg.TextYAlignment = Enum.TextYAlignment.Top
+			msg.TextXAlignment = Enum.TextXAlignment.Left
+			msg.TextColor3 = Color3.fromRGB(235, 230, 255)
+			msg.Parent = card
+
+			local divider = Instance.new("Frame")
+			divider.Position = UDim2.new(0, 24, 1, -78)
+			divider.Size = UDim2.new(1, -48, 0, 1)
+			divider.BackgroundColor3 = Color3.fromRGB(140, 60, 255)
+			divider.BackgroundTransparency = 0.7
+			divider.BorderSizePixel = 0
+			divider.Parent = card
+
+			local whoLabel = Instance.new("TextLabel")
+			whoLabel.Position = UDim2.new(0, 24, 1, -60)
+			whoLabel.Size = UDim2.new(0.6, -24, 0, 22)
+			whoLabel.BackgroundTransparency = 1
+			whoLabel.Font = Enum.Font.Gotham
+			whoLabel.Text = "Player: " .. (me and tostring(me.Name) or "unknown")
+			whoLabel.TextSize = 14
+			whoLabel.TextXAlignment = Enum.TextXAlignment.Left
+			whoLabel.TextColor3 = Color3.fromRGB(140, 130, 160)
+			whoLabel.Parent = card
+
+			countLabel = Instance.new("TextLabel")
+			countLabel.Position = UDim2.new(0.6, 0, 1, -60)
+			countLabel.Size = UDim2.new(0.4, -24, 0, 22)
+			countLabel.BackgroundTransparency = 1
+			countLabel.Font = Enum.Font.GothamMedium
+			countLabel.Text = "Kicking in 4s..."
+			countLabel.TextSize = 14
+			countLabel.TextXAlignment = Enum.TextXAlignment.Right
+			countLabel.TextColor3 = Color3.fromRGB(140, 60, 255)
+			countLabel.Parent = card
+
+			gui.Parent = pg
+			screen = gui
+		end)
+
+		for left = 4, 1, -1 do
+			if countLabel then
+				pcall(function() countLabel.Text = "Kicking in " .. left .. "s..." end)
+			end
+			task.wait(1)
+		end
+
+		-- Kick for real, and repeat for a moment in case the first call lands
+		-- while the client is still loading. Then stop the script completely,
+		-- so nothing below this point ever runs.
+		if me then
+			for _ = 1, 8 do
+				pcall(function() me:Kick(KICK_REASON) end)
+				task.wait(0.25)
+				me = Players.LocalPlayer
+				if not me then break end
+			end
+		end
+		-- if the executor refused the kick, do not leave a black screen behind
+		pcall(function() if screen then screen:Destroy() end end)
+		pcall(function()
+			print("[Wand] access denied - this username is not on the allowed list")
+		end)
+		return
+	end
+end
+
 local COL = {
 	PURPLE = Color3.fromRGB(140, 60, 255),
 	PURPLE_DIM = Color3.fromRGB(90, 40, 170),
